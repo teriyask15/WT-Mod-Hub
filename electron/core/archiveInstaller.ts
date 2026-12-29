@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { detectModTypeFromTree } from './blkParser.ts';
 import { installSoundPackFromFiles } from './soundPacks.ts';
 import { setSoundModEnabled } from './configBlk.ts';
+import { assertInsideDir, sanitizeWindowsName } from './pathSafety.ts';
 import type { InstallResult, MetadataStore } from './types.ts';
 
 const execFileAsync = promisify(execFile);
@@ -23,12 +24,37 @@ export function find7zExecutable(): string | null {
 }
 
 export function sanitizeFolderName(name: string): string {
-  const cleaned = name
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/[. ]+$/, '');
-  return cleaned || 'wt_mod';
+  return sanitizeWindowsName(name, 'WT_Skin');
+}
+
+const DANGEROUS_HANGAR_EXTS = new Set([
+  '.exe',
+  '.dll',
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.vbs',
+  '.vbe',
+  '.js',
+  '.jse',
+  '.wsf',
+  '.msi',
+  '.scr',
+  '.com',
+  '.sys',
+  '.lnk',
+  '.reg',
+  '.hta',
+]);
+
+export function isDangerousHangarFile(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\.?\//, '');
+  const lower = normalized.toLowerCase();
+  if (lower === 'config.blk' || lower === 'config.blk.wtmodhub.bak') {
+    return true;
+  }
+  const ext = path.extname(lower);
+  return DANGEROUS_HANGAR_EXTS.has(ext);
 }
 
 function getUniqueDirPath(parentDir: string, desiredName: string): string {
@@ -42,14 +68,38 @@ function getUniqueDirPath(parentDir: string, desiredName: string): string {
   return candidate;
 }
 
-function copyDirRecursive(src: string, dest: string) {
+interface CopyOptions {
+  blockDangerousFiles?: boolean;
+  rootDest?: string;
+  currentRel?: string;
+}
+
+function copyDirRecursive(src: string, dest: string, options: CopyOptions = {}) {
+  const rootDest = options.rootDest || dest;
+  const currentRel = options.currentRel || '';
   fs.mkdirSync(dest, { recursive: true });
+
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue;
+
     const srcPath = path.join(src, entry.name);
-    const destPath = path.join(dest, entry.name);
+    const relPath = currentRel ? `${currentRel}/${entry.name}` : entry.name;
+    const destPath = assertInsideDir(
+      rootDest,
+      path.join(dest, entry.name),
+      'Путь распаковки',
+    );
+
     if (entry.isDirectory()) {
-      copyDirRecursive(srcPath, destPath);
+      copyDirRecursive(srcPath, destPath, {
+        blockDangerousFiles: options.blockDangerousFiles,
+        rootDest,
+        currentRel: relPath,
+      });
     } else if (entry.isFile()) {
+      if (options.blockDangerousFiles && isDangerousHangarFile(relPath)) {
+        continue;
+      }
       fs.copyFileSync(srcPath, destPath);
     }
   }
@@ -60,11 +110,24 @@ export async function extractArchive(archivePath: string, destDir: string): Prom
   const sevenZip = find7zExecutable();
 
   if (sevenZip) {
-    await execFileAsync(sevenZip, ['x', archivePath, `-o${destDir}`, '-y'], {
-      windowsHide: true,
-      maxBuffer: 1024 * 1024 * 16,
-    });
-    return;
+    try {
+      await execFileAsync(sevenZip, ['x', archivePath, `-o${destDir}`, '-y', '-p'], {
+        windowsHide: true,
+        timeout: 120_000,
+        maxBuffer: 1024 * 1024 * 10,
+      });
+      return;
+    } catch (err) {
+      const e = err as { killed?: boolean; stderr?: string; message?: string };
+      if (e.killed) {
+        throw new Error('Таймаут распаковки архива (возможно, архив повреждён или слишком большой).');
+      }
+      const stderr = String(e.stderr || e.message || '');
+      if (/wrong password|can not open encrypted archive/i.test(stderr)) {
+        throw new Error('Архив защищён паролем. Распакуй его вручную.');
+      }
+      throw err;
+    }
   }
 
   if (archivePath.toLowerCase().endsWith('.zip')) {
@@ -76,7 +139,7 @@ export async function extractArchive(archivePath: string, destDir: string): Prom
         '-Command',
         `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
       ],
-      { windowsHide: true },
+      { windowsHide: true, timeout: 120_000 },
     );
     return;
   }
@@ -171,7 +234,8 @@ export async function installArchiveToWt(
               : rawDirName;
 
         const destDir = getUniqueDirPath(userSkinsDir, preferredName);
-        copyDirRecursive(skinSrc, destDir);
+        assertInsideDir(userSkinsDir, destDir, 'Папка скина');
+        copyDirRecursive(skinSrc, destDir, { rootDest: userSkinsDir });
         const folderName = path.basename(destDir);
         installedNames.push(folderName);
 
@@ -244,8 +308,12 @@ export async function installArchiveToWt(
           path.resolve(sightSrc) === path.resolve(tempDir)
             ? sanitizeFolderName(options.title || baseArchiveName)
             : sanitizeFolderName(path.basename(sightSrc));
-        const destDir = path.join(sightsDir, folderName);
-        copyDirRecursive(sightSrc, destDir);
+        const destDir = assertInsideDir(
+          sightsDir,
+          path.join(sightsDir, folderName),
+          'Папка прицела',
+        );
+        copyDirRecursive(sightSrc, destDir, { rootDest: sightsDir });
         installedNames.push(folderName);
       }
       return {
@@ -264,7 +332,12 @@ export async function installArchiveToWt(
       const installedNames: string[] = [];
       for (const missionFile of detected.missionFiles) {
         const fileName = path.basename(missionFile);
-        fs.copyFileSync(missionFile, path.join(missionsDir, fileName));
+        const destFile = assertInsideDir(
+          missionsDir,
+          path.join(missionsDir, fileName),
+          'Файл миссии',
+        );
+        fs.copyFileSync(missionFile, destFile);
         installedNames.push(fileName);
       }
       return {
@@ -278,7 +351,7 @@ export async function installArchiveToWt(
     }
 
     if (detected.modType === 'hangar') {
-      copyDirRecursive(tempDir, wtPath);
+      copyDirRecursive(tempDir, wtPath, { blockDangerousFiles: true, rootDest: wtPath });
       const names = detected.hangarFiles.map((f) => path.relative(tempDir, f));
       return {
         ok: true,

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { KillMessageEntry, KillMessagesState } from './types.ts';
+import { atomicWriteFileSync } from './pathSafety.ts';
 
 const KNOWN_KEYS: { key: string; labelRu: string; labelEn: string }[] = [
   { key: 'exp_reasons/kill', labelRu: 'Самолёт уничтожен', labelEn: 'Aircraft destroyed' },
@@ -140,12 +141,12 @@ export function saveKillMessages(
     let changed = false;
     if (patch.ru !== undefined && ruIdx >= 0) {
       while (cols.length <= ruIdx) cols.push('');
-      cols[ruIdx] = patch.ru;
+      cols[ruIdx] = patch.ru.replace(/[\r\n]+/g, ' ');
       changed = true;
     }
     if (patch.en !== undefined && enIdx >= 0) {
       while (cols.length <= enIdx) cols.push('');
-      cols[enIdx] = patch.en;
+      cols[enIdx] = patch.en.replace(/[\r\n]+/g, ' ');
       changed = true;
     }
     if (changed) {
@@ -153,7 +154,7 @@ export function saveKillMessages(
     }
   }
 
-  fs.writeFileSync(csvPath, lines.join(eol), 'utf8');
+  atomicWriteFileSync(csvPath, lines.join(eol), 'utf8');
   return readKillMessages(wtPath);
 }
 

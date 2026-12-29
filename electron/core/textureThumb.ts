@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { atomicWriteFileSync } from './pathSafety.ts';
 
 const DEFAULT_MAX_WIDTH = 384;
 const DEFAULT_MAX_HEIGHT = 240;
@@ -278,13 +279,22 @@ function decodeTgaToRgba(filePath: string, maxW: number, maxH: number): { rgba: 
     const descriptor = header[17];
     const topToBottom = (descriptor & 0x20) !== 0;
 
-    if (srcW === 0 || srcH === 0 || (bppBits !== 24 && bppBits !== 32)) return null;
+    if (
+      srcW === 0 ||
+      srcH === 0 ||
+      srcW > 16384 ||
+      srcH > 16384 ||
+      (bppBits !== 24 && bppBits !== 32)
+    ) {
+      return null;
+    }
     if (imageType !== 2 && imageType !== 10) return null;
 
     const colorMapBytes = colorMapType === 1 ? colorMapLen * Math.ceil(colorMapDepth / 8) : 0;
     const dataOffset = 18 + idLength + colorMapBytes;
     const bpp = bppBits / 8;
     const stat = fs.fstatSync(fd);
+    if (dataOffset >= stat.size) return null;
 
     const { outW, outH } = calcThumbSize(srcW, srcH, maxW, maxH);
     const out = Buffer.alloc(outW * outH * 4);
@@ -420,7 +430,7 @@ export function generateTextureThumbnail(
     if (!decoded) return null;
 
     const png = encodeRgbaToPng(decoded.rgba, decoded.width, decoded.height);
-    fs.writeFileSync(cachePath, png);
+    atomicWriteFileSync(cachePath, png);
     return cachePath;
   } catch {
     return null;

@@ -1,6 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SoundPackConflict, SoundPackEntry } from './types.ts';
+import {
+  assertInsideDir,
+  assertSafeNameSegment,
+  atomicWriteFileSync,
+  isInsideDir,
+  WINDOWS_RESERVED_NAME_RE,
+} from './pathSafety.ts';
 
 interface StoredSoundPack {
   id: string;
@@ -20,13 +27,13 @@ function getPacksRoot(wtPath: string): string {
 }
 
 function sanitizeId(name: string): string {
-  return (
+  const cleaned =
     name
       .toLowerCase()
       .replace(/[^a-zа-яё0-9_-]+/gi, '_')
       .replace(/^_+|_+$/g, '')
-      .slice(0, 48) || 'sound_pack'
-  );
+      .slice(0, 48) || 'sound_pack';
+  return WINDOWS_RESERVED_NAME_RE.test(cleaned) ? `_${cleaned}` : cleaned;
 }
 
 function loadStore(storePath: string): SoundPacksStore {
@@ -45,8 +52,7 @@ function loadStore(storePath: string): SoundPacksStore {
 }
 
 function saveStore(storePath: string, store: SoundPacksStore): void {
-  fs.mkdirSync(path.dirname(storePath), { recursive: true });
-  fs.writeFileSync(storePath, JSON.stringify(store, null, 2), 'utf8');
+  atomicWriteFileSync(storePath, JSON.stringify(store, null, 2), 'utf8');
 }
 
 function getPackDirSize(dir: string): number {
@@ -75,20 +81,25 @@ export function syncSoundModDir(wtPath: string, storePath: string): void {
   for (const pack of store.packs) {
     if (!pack.enabled) continue;
     const packDir = path.join(packsRoot, pack.id);
+    if (!isInsideDir(packsRoot, packDir)) continue;
     if (!fs.existsSync(packDir)) continue;
     for (const bf of pack.bankFiles) {
-      const src = path.join(packDir, bf);
+      const safeName = path.basename(bf);
+      const src = path.join(packDir, safeName);
+      if (!isInsideDir(packDir, src)) continue;
       if (fs.existsSync(src)) {
-        desiredFiles.add(bf);
-        fileToSource.set(bf, src);
+        desiredFiles.add(safeName);
+        fileToSource.set(safeName, src);
       }
     }
   }
 
   // Remove previously managed files no longer active
   for (const oldFile of store.managedFiles) {
-    if (!desiredFiles.has(oldFile)) {
-      const p = path.join(soundModDir, oldFile);
+    const safeOld = path.basename(oldFile);
+    if (!desiredFiles.has(safeOld)) {
+      const p = path.join(soundModDir, safeOld);
+      if (!isInsideDir(soundModDir, p)) continue;
       if (fs.existsSync(p)) {
         try {
           fs.unlinkSync(p);
@@ -101,7 +112,8 @@ export function syncSoundModDir(wtPath: string, storePath: string): void {
 
   // Copy active pack files into sound/mod
   for (const [fileName, srcPath] of fileToSource.entries()) {
-    const dest = path.join(soundModDir, fileName);
+    const dest = path.join(soundModDir, path.basename(fileName));
+    if (!isInsideDir(soundModDir, dest)) continue;
     fs.copyFileSync(srcPath, dest);
   }
 
@@ -208,11 +220,14 @@ export function deleteSoundPack(
   wtPath: string,
   storePath: string,
 ): SoundPackEntry[] {
+  const safeId = assertSafeNameSegment(packId, 'ID пака озвучки');
+  const packsRoot = getPacksRoot(wtPath);
+  const packDir = assertInsideDir(packsRoot, path.join(packsRoot, safeId), 'Папка пака озвучки');
+
   const store = loadStore(storePath);
-  store.packs = store.packs.filter((p) => p.id !== packId);
+  store.packs = store.packs.filter((p) => p.id !== safeId);
   saveStore(storePath, store);
 
-  const packDir = path.join(getPacksRoot(wtPath), packId);
   if (fs.existsSync(packDir)) {
     fs.rmSync(packDir, { recursive: true, force: true });
   }

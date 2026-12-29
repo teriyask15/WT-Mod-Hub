@@ -15,7 +15,11 @@ import {
   setSoundModEnabled,
   setTestLocalization,
 } from '../electron/core/configBlk.ts';
-import { isGenericSiteTitle } from '../electron/core/archiveInstaller.ts';
+import { isDangerousHangarFile, isGenericSiteTitle, sanitizeFolderName } from '../electron/core/archiveInstaller.ts';
+import { isInsideDir } from '../electron/core/pathSafety.ts';
+import { cloneSkinBlkForVehicle, deleteSkin, renameSkin, toggleSkin } from '../electron/core/wtScanner.ts';
+import { deleteSoundPack } from '../electron/core/soundPacks.ts';
+import { verifyDownloadedExe } from '../electron/core/updater.ts';
 import { generateTextureThumbnail } from '../electron/core/textureThumb.ts';
 import { optimizeSkinTgaToDds } from '../electron/core/tgaToDds.ts';
 import {
@@ -500,5 +504,170 @@ drawTexts{
 
     const missing = invoked.filter((ch) => !handled.has(ch));
     assert.deepEqual(missing, [], `Missing ipcMain.handle for: ${missing.join(', ')}`);
+  });
+});
+
+describe('security & crash-test suite', () => {
+  it('blocks sibling prefix bypass and path traversal via isInsideDir & sanitizeFolderName', () => {
+    const base = path.join(os.tmpdir(), 'War Thunder');
+    const sibling = path.join(os.tmpdir(), 'War Thunder_evil', 'file.blk');
+    const traversal = path.join(base, '..', 'secret.txt');
+    const child = path.join(base, 'UserSkins', 'ef_2000');
+
+    assert.equal(isInsideDir(base, sibling), false);
+    assert.equal(isInsideDir(base, traversal), false);
+    assert.equal(isInsideDir(base, base), false);
+    assert.equal(isInsideDir(base, child), true);
+
+    assert.equal(sanitizeFolderName('CON'), '_CON');
+    assert.equal(sanitizeFolderName('NUL'), '_NUL');
+    assert.equal(sanitizeFolderName('AUX.txt'), '_AUX.txt');
+    assert.equal(sanitizeFolderName('COM1'), '_COM1');
+    assert.equal(sanitizeFolderName('skin...   '), 'skin');
+    assert.equal(sanitizeFolderName('../../evil'), '_.._evil');
+  });
+
+  it('rejects traversal names in skin and sound pack operations', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wtmodhub-sec-'));
+    try {
+      const store = path.join(tmp, 'sound-packs.json');
+      const meta = {};
+      assert.throws(() => toggleSkin(tmp, '../outside', true));
+      assert.throws(() => deleteSkin(tmp, '../outside', true, meta));
+      assert.throws(() => renameSkin(tmp, '../outside', 'safe', true, meta));
+      assert.throws(() => cloneSkinBlkForVehicle(tmp, '../outside', true, 'a.blk', 'b'));
+      assert.throws(() => deleteSoundPack('../outside', tmp, store));
+      assert.throws(() => setCustomHangar(tmp, 'evil.blk"\nfoo:b=yes'));
+      assert.throws(() => setCustomHangar(tmp, '../outside.blk'));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks dangerous executables and config.blk in hangar archives', () => {
+    assert.equal(isDangerousHangarFile('payload.exe'), true);
+    assert.equal(isDangerousHangarFile('sub/hook.dll'), true);
+    assert.equal(isDangerousHangarFile('run.bat'), true);
+    assert.equal(isDangerousHangarFile('script.ps1'), true);
+    assert.equal(isDangerousHangarFile('config.blk'), true);
+    assert.equal(isDangerousHangarFile('config.blk.wtmodhub.bak'), true);
+
+    assert.equal(isDangerousHangarFile('hangar_custom.blk'), false);
+    assert.equal(isDangerousHangarFile('levels/my_hangar.bin'), false);
+    assert.equal(isDangerousHangarFile('tex/sky.dds'), false);
+  });
+
+  it('handles malformed/corrupt DDS and TGA textures without crashing or leaving partial files', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wtmodhub-fuzz-'));
+    const cacheDir = path.join(tmp, 'cache');
+    try {
+      // Truncated files
+      const truncDds = path.join(tmp, 'trunc.dds');
+      const truncTga = path.join(tmp, 'trunc.tga');
+      fs.writeFileSync(truncDds, Buffer.alloc(50, 0));
+      fs.writeFileSync(truncTga, Buffer.alloc(50, 0));
+      assert.equal(generateTextureThumbnail(truncDds, cacheDir), null);
+      assert.equal(generateTextureThumbnail(truncTga, cacheDir), null);
+
+      // RLE TGA where idLength + colorMapBytes exceeds file size (previously negative Buffer.alloc!)
+      const badOffsetTga = Buffer.alloc(160, 0);
+      badOffsetTga[0] = 255; // idLength = 255 > file size 160
+      badOffsetTga[2] = 10; // RLE
+      badOffsetTga.writeUInt16LE(8, 12);
+      badOffsetTga.writeUInt16LE(8, 14);
+      badOffsetTga[16] = 24;
+      const badOffsetPath = path.join(tmp, 'bad_offset.tga');
+      fs.writeFileSync(badOffsetPath, badOffsetTga);
+      assert.equal(generateTextureThumbnail(badOffsetPath, cacheDir), null);
+
+      // Malformed huge dimensions TGA
+      const hugeTga = Buffer.alloc(200, 0);
+      hugeTga[2] = 2;
+      hugeTga.writeUInt16LE(65535, 12);
+      hugeTga.writeUInt16LE(65535, 14);
+      hugeTga[16] = 32;
+      const hugeTgaPath = path.join(tmp, 'huge.tga');
+      fs.writeFileSync(hugeTgaPath, hugeTga);
+      assert.equal(generateTextureThumbnail(hugeTgaPath, cacheDir), null);
+
+      // Corrupt DDS with huge width
+      const hugeDds = Buffer.alloc(200, 0);
+      hugeDds.write('DDS ', 0, 'ascii');
+      hugeDds.writeUInt32LE(124, 4);
+      hugeDds.writeUInt32LE(16, 12);
+      hugeDds.writeUInt32LE(999999, 16);
+      const hugeDdsPath = path.join(tmp, 'huge.dds');
+      fs.writeFileSync(hugeDdsPath, hugeDds);
+      assert.equal(generateTextureThumbnail(hugeDdsPath, cacheDir), null);
+
+      // Rollback test for optimizeSkinTgaToDds: valid 1st TGA + invalid 2nd TGA
+      const rollDir = path.join(tmp, 'rollback');
+      fs.mkdirSync(rollDir, { recursive: true });
+      const validTga = Buffer.alloc(18 + 4 * 4 * 4, 128);
+      validTga[2] = 2;
+      validTga.writeUInt16LE(4, 12);
+      validTga.writeUInt16LE(4, 14);
+      validTga[16] = 32;
+      fs.writeFileSync(path.join(rollDir, 'a_valid.tga'), validTga);
+
+      const invalidTga = Buffer.alloc(100, 0);
+      invalidTga[2] = 2;
+      invalidTga.writeUInt16LE(30000, 12);
+      invalidTga.writeUInt16LE(30000, 14);
+      invalidTga[16] = 32;
+      fs.writeFileSync(path.join(rollDir, 'b_invalid.tga'), invalidTga);
+
+      assert.throws(() => optimizeSkinTgaToDds(rollDir, 'rollback'));
+      assert.equal(fs.existsSync(path.join(rollDir, 'a_valid.dds')), false);
+      assert.equal(fs.existsSync(path.join(rollDir, 'a_valid.tga')), true);
+      assert.equal(fs.existsSync(path.join(rollDir, 'b_invalid.tga')), true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('sanitizes multiline kill messages so CSV structure stays intact', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wtmodhub-csv-'));
+    try {
+      const langDir = path.join(tmp, 'lang');
+      fs.mkdirSync(langDir, { recursive: true });
+      const csvPath = path.join(langDir, 'menu.csv');
+      fs.writeFileSync(
+        csvPath,
+        [
+          '"<ID|readonly|noverify>";"<English>";"<Russian>"',
+          '"exp_reasons/kill";"Aircraft destroyed";"Самолёт уничтожен"',
+        ].join('\n'),
+        'utf8',
+      );
+      saveKillMessages(tmp, {
+        'exp_reasons/kill': { ru: 'ПЕРВАЯ\r\nВТОРАЯ', en: 'LINE1\nLINE2' },
+      });
+      const lines = fs.readFileSync(csvPath, 'utf8').split(/\r?\n/);
+      assert.equal(lines.length, 2);
+      const state = readKillMessages(tmp);
+      assert.equal(state.entries.find((e) => e.key === 'exp_reasons/kill')?.ru, 'ПЕРВАЯ ВТОРАЯ');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('verifies downloaded updater executable signature and size', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wtmodhub-upd-'));
+    try {
+      const fakeHtml = path.join(tmp, 'fake.exe');
+      fs.writeFileSync(fakeHtml, '<html>Not an exe</html>'.repeat(5000));
+      assert.equal(verifyDownloadedExe(fakeHtml).ok, false);
+
+      const goodExe = path.join(tmp, 'good.exe');
+      const buf = Buffer.alloc(70 * 1024, 0);
+      buf[0] = 0x4d; // 'M'
+      buf[1] = 0x5a; // 'Z'
+      fs.writeFileSync(goodExe, buf);
+      assert.equal(verifyDownloadedExe(goodExe, buf.length).ok, true);
+      assert.equal(verifyDownloadedExe(goodExe, buf.length + 10).ok, false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

@@ -63,6 +63,9 @@ export class DownloadsWatcher {
 
         this.pendingTimers.set(filename, timer);
       });
+      this.watcher.on('error', () => {
+        this.stop();
+      });
     } catch {
       this.watcher = null;
     }

@@ -52,8 +52,56 @@ export function selectWindowsAsset(
   return exeAssets[0];
 }
 
-function httpsGetJson<T>(url: string, userAgent: string): Promise<{ status: number; data: T | null }> {
+const MIN_EXE_BYTES = 64 * 1024;
+const MAX_REDIRECTS = 5;
+
+export function verifyDownloadedExe(
+  filePath: string,
+  expectedSize?: number,
+): { ok: boolean; reason?: string } {
+  try {
+    if (!fs.existsSync(filePath)) {
+      return { ok: false, reason: 'Скачанный файл обновления не найден.' };
+    }
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) {
+      return { ok: false, reason: 'Скачанный объект не является файлом.' };
+    }
+    if (stat.size < MIN_EXE_BYTES) {
+      return { ok: false, reason: 'Файл обновления слишком мал или повреждён.' };
+    }
+    if (expectedSize && expectedSize > 0 && stat.size !== expectedSize) {
+      return {
+        ok: false,
+        reason: `Размер файла обновления не совпадает (${stat.size} != ${expectedSize}).`,
+      };
+    }
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const magic = Buffer.alloc(2);
+      const read = fs.readSync(fd, magic, 0, 2, 0);
+      if (read < 2 || magic[0] !== 0x4d || magic[1] !== 0x5a) {
+        return { ok: false, reason: 'Некорректная сигнатура исполняемого файла (ожидался MZ).' };
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function httpsGetJson<T>(
+  url: string,
+  userAgent: string,
+  redirectsLeft = MAX_REDIRECTS,
+): Promise<{ status: number; data: T | null }> {
   return new Promise((resolve, reject) => {
+    if (redirectsLeft <= 0) {
+      reject(new Error('Слишком много редиректов'));
+      return;
+    }
     const req = https.get(
       url,
       {
@@ -67,7 +115,16 @@ function httpsGetJson<T>(url: string, userAgent: string): Promise<{ status: numb
         const status = res.statusCode || 0;
         if (status >= 300 && status < 400 && res.headers.location) {
           res.resume();
-          httpsGetJson<T>(res.headers.location, userAgent).then(resolve, reject);
+          try {
+            const nextUrl = new URL(res.headers.location, url);
+            if (nextUrl.protocol !== 'https:') {
+              reject(new Error('Запрещён редирект на небезопасный протокол (не HTTPS).'));
+              return;
+            }
+            httpsGetJson<T>(nextUrl.toString(), userAgent, redirectsLeft - 1).then(resolve, reject);
+          } catch (err) {
+            reject(err);
+          }
           return;
         }
         let raw = '';
@@ -104,12 +161,26 @@ function downloadFileWithRedirects(
   destPath: string,
   userAgent: string,
   onProgress: (received: number, total: number) => void,
+  redirectsLeft = MAX_REDIRECTS,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
+    if (redirectsLeft <= 0) {
+      reject(new Error('Слишком много редиректов'));
+      return;
+    }
+    const partPath = `${destPath}.part`;
+    const cleanupPart = () => {
+      try {
+        if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+      } catch {
+        // ignore
+      }
+    };
+
     const req = https.get(
       url,
       {
-        timeout: 60000,
+        timeout: 30000,
         headers: {
           'User-Agent': userAgent,
           Accept: 'application/octet-stream',
@@ -119,10 +190,22 @@ function downloadFileWithRedirects(
         const status = res.statusCode || 0;
         if (status >= 300 && status < 400 && res.headers.location) {
           res.resume();
-          downloadFileWithRedirects(res.headers.location, destPath, userAgent, onProgress).then(
-            resolve,
-            reject,
-          );
+          try {
+            const nextUrl = new URL(res.headers.location, url);
+            if (nextUrl.protocol !== 'https:') {
+              reject(new Error('Запрещён редирект на небезопасный протокол (не HTTPS).'));
+              return;
+            }
+            downloadFileWithRedirects(
+              nextUrl.toString(),
+              destPath,
+              userAgent,
+              onProgress,
+              redirectsLeft - 1,
+            ).then(resolve, reject);
+          } catch (err) {
+            reject(err);
+          }
           return;
         }
         if (status !== 200) {
@@ -133,7 +216,6 @@ function downloadFileWithRedirects(
 
         const total = Number.parseInt(String(res.headers['content-length'] || '0'), 10) || 0;
         let received = 0;
-        const partPath = `${destPath}.part`;
         const ws = fs.createWriteStream(partPath);
         let lastEmit = 0;
 
@@ -146,6 +228,12 @@ function downloadFileWithRedirects(
           }
         });
 
+        res.on('error', (err) => {
+          ws.destroy();
+          cleanupPart();
+          reject(err);
+        });
+
         res.pipe(ws);
         ws.on('finish', () => {
           ws.close(() => {
@@ -154,18 +242,23 @@ function downloadFileWithRedirects(
               fs.renameSync(partPath, destPath);
               resolve(destPath);
             } catch (err) {
+              cleanupPart();
               reject(err);
             }
           });
         });
         ws.on('error', (err) => {
-          try { fs.unlinkSync(partPath); } catch { /* ignore */ }
+          cleanupPart();
           reject(err);
         });
       },
     );
-    req.on('error', reject);
+    req.on('error', (err) => {
+      cleanupPart();
+      reject(err);
+    });
     req.on('timeout', () => {
+      cleanupPart();
       req.destroy(new Error('Таймаут скачивания обновления'));
     });
   });
@@ -272,7 +365,8 @@ export class BackgroundUpdater {
         return this.state;
       }
 
-      const preferPortable = Boolean(process.env.PORTABLE_EXECUTABLE_FILE) || true;
+      // Prefer portable build unless installed under Programs directory
+      const preferPortable = !process.execPath.toLowerCase().includes('appdata\\local\\programs');
       const asset = selectWindowsAsset(res.data.assets || [], preferPortable);
       if (!asset) {
         this.setState({
@@ -286,12 +380,13 @@ export class BackgroundUpdater {
       }
 
       fs.mkdirSync(this.updatesDir, { recursive: true });
-      const destPath = path.join(this.updatesDir, asset.name);
+      const destPath = path.join(this.updatesDir, path.basename(asset.name));
 
-      // Reuse already-downloaded file if size matches
+      // Reuse already-downloaded file if size and PE header match
       if (fs.existsSync(destPath)) {
-        const stat = fs.statSync(destPath);
-        if (asset.size > 0 && stat.size === asset.size) {
+        const cachedCheck = verifyDownloadedExe(destPath, asset.size);
+        if (cachedCheck.ok && asset.size > 0) {
+          const stat = fs.statSync(destPath);
           this.setState({
             status: 'ready',
             currentVersion: this.currentVersion,
@@ -340,6 +435,19 @@ export class BackgroundUpdater {
         },
       );
 
+      const integrity = verifyDownloadedExe(savedPath, asset.size);
+      if (!integrity.ok) {
+        try { fs.unlinkSync(savedPath); } catch { /* ignore */ }
+        this.setState({
+          status: 'error',
+          currentVersion: this.currentVersion,
+          latestVersion,
+          releaseUrl,
+          message: `Проверка обновления не пройдена: ${integrity.reason}`,
+        });
+        return this.state;
+      }
+
       this.setState({
         status: 'ready',
         currentVersion: this.currentVersion,
@@ -366,23 +474,38 @@ export class BackgroundUpdater {
 
   installDownloadedUpdate(): boolean {
     const filePath = this.state.downloadedPath;
-    if (!filePath || !fs.existsSync(filePath)) return false;
+    if (!filePath || !verifyDownloadedExe(filePath).ok) return false;
 
     const portableTarget = process.env.PORTABLE_EXECUTABLE_FILE;
     if (portableTarget && fs.existsSync(portableTarget)) {
       const scriptPath = path.join(os.tmpdir(), `wtmodhub-update-${Date.now()}.cmd`);
+      // Use env vars instead of interpolating paths into script body to prevent CMD injection
       const bat = [
         '@echo off',
-        'timeout /t 2 /nobreak >nul',
-        `copy /y "${filePath}" "${portableTarget}" >nul`,
-        `start "" "${portableTarget}"`,
-        `del "%~f0"`,
+        'setlocal',
+        'set /a RETRIES=0',
+        ':retry',
+        'timeout /t 1 /nobreak >nul',
+        'move /Y "%WTMH_SRC%" "%WTMH_DST%" >nul 2>&1',
+        'if not errorlevel 1 goto launch',
+        'set /a RETRIES+=1',
+        'if %RETRIES% LSS 15 goto retry',
+        'goto cleanup',
+        ':launch',
+        'start "" "%WTMH_DST%"',
+        ':cleanup',
+        'del "%~f0"',
       ].join('\r\n');
       fs.writeFileSync(scriptPath, bat, 'utf8');
       spawn('cmd.exe', ['/c', scriptPath], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
+        env: {
+          ...process.env,
+          WTMH_SRC: filePath,
+          WTMH_DST: portableTarget,
+        },
       }).unref();
     } else {
       spawn(filePath, [], {

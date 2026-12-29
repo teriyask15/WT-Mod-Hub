@@ -84,34 +84,55 @@ export default function App() {
   }, []);
 
   const refreshAll = useCallback(async () => {
-    const [val, s, unused, inv, cfg, packs, profs, settings, upd, km, running] =
-      await Promise.all([
-        window.wtApi.validateWtPath(),
-        window.wtApi.listSkins(),
-        window.wtApi.scanUnusedSkinFiles(),
-        window.wtApi.scanOtherMods(),
-        window.wtApi.getConfig(),
-        window.wtApi.listSoundPacks(),
-        window.wtApi.listProfiles(),
-        window.wtApi.getSettings(),
-        window.wtApi.getUpdateStatus(),
-        window.wtApi.readKillMessages(),
-        window.wtApi.isWtRunning(),
-      ]);
-    setValidation(val);
-    setSkins(s);
-    setUnusedFiles(unused);
-    setInventory(inv);
-    setConfig(cfg);
-    setSoundPacks(packs);
-    setProfiles(profs);
-    setWatchDownloads(settings.watchDownloads !== false);
-    setAutoUpdate(settings.autoUpdate !== false);
-    setMinimizeToTray(settings.minimizeToTray !== false);
-    if (upd) setUpdateState(upd);
-    setKillMessages(km);
-    setWtRunning(running);
-  }, []);
+    const results = await Promise.allSettled([
+      window.wtApi.validateWtPath(),
+      window.wtApi.listSkins(),
+      window.wtApi.scanUnusedSkinFiles(),
+      window.wtApi.scanOtherMods(),
+      window.wtApi.getConfig(),
+      window.wtApi.listSoundPacks(),
+      window.wtApi.listProfiles(),
+      window.wtApi.getSettings(),
+      window.wtApi.getUpdateStatus(),
+      window.wtApi.readKillMessages(),
+      window.wtApi.isWtRunning(),
+    ]);
+
+    const [val, s, unused, inv, cfg, packs, profs, settings, upd, km, running] = results;
+
+    if (val.status === 'fulfilled') setValidation(val.value);
+    if (s.status === 'fulfilled') setSkins(s.value);
+    if (unused.status === 'fulfilled') setUnusedFiles(unused.value);
+    if (inv.status === 'fulfilled') setInventory(inv.value);
+    if (cfg.status === 'fulfilled') setConfig(cfg.value);
+    if (packs.status === 'fulfilled') setSoundPacks(packs.value);
+    if (profs.status === 'fulfilled') setProfiles(profs.value);
+    if (settings.status === 'fulfilled') {
+      setWatchDownloads(settings.value.watchDownloads !== false);
+      setAutoUpdate(settings.value.autoUpdate !== false);
+      setMinimizeToTray(settings.value.minimizeToTray !== false);
+    }
+    if (upd.status === 'fulfilled' && upd.value) setUpdateState(upd.value);
+    if (km.status === 'fulfilled') setKillMessages(km.value);
+    if (running.status === 'fulfilled') setWtRunning(running.value);
+
+    const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (firstRejected) {
+      console.error('refreshAll partial failure:', firstRejected.reason);
+      const msg =
+        firstRejected.reason instanceof Error
+          ? firstRejected.reason.message
+          : String(firstRejected.reason);
+      pushToast({
+        id: `refresh-err-${Date.now()}`,
+        filename: 'Частичная ошибка загрузки',
+        receivedBytes: 0,
+        totalBytes: 0,
+        status: 'error',
+        message: msg,
+      });
+    }
+  }, [pushToast]);
 
   useEffect(() => {
     refreshAll();
@@ -214,7 +235,7 @@ export default function App() {
             </div>
             <div className="flex items-center justify-between mt-1">
               <p className="text-[10px] font-mono tracking-wide" style={{ color: 'var(--text-muted)' }}>
-                v{updateState?.currentVersion || '0.3.0'}
+                v{updateState?.currentVersion || '0.3.2'}
               </p>
               <button
                 onClick={() => handleChangeLang(lang === 'ru' ? 'en' : 'ru')}

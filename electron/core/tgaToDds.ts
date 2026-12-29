@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { OptimizeTgaResult } from './types.ts';
+import { atomicWriteFileSync } from './pathSafety.ts';
 
 interface DecodedImage {
   width: number;
@@ -25,7 +26,7 @@ function decodeTgaFull(filePath: string): DecodedImage {
   const descriptor = buf[17];
   const topToBottom = (descriptor & 0x20) !== 0;
 
-  if (width === 0 || height === 0) {
+  if (width === 0 || height === 0 || width > 16384 || height > 16384) {
     throw new Error(`Некорректный размер TGA: ${width}x${height}`);
   }
   if (bppBits !== 24 && bppBits !== 32) {
@@ -37,6 +38,9 @@ function decodeTgaFull(filePath: string): DecodedImage {
 
   const colorMapBytes = colorMapType === 1 ? colorMapLen * Math.ceil(colorMapDepth / 8) : 0;
   let offset = 18 + idLength + colorMapBytes;
+  if (offset >= buf.length) {
+    throw new Error(`Повреждённый или обрезанный TGA файл: ${path.basename(filePath)}`);
+  }
   const bpp = bppBits / 8;
   const totalPixels = width * height;
   const rgba = new Uint8Array(totalPixels * 4);
@@ -342,7 +346,7 @@ export function convertTgaFileToDds(tgaPath: string, ddsPath: string): { origina
 
   const header = buildDdsHeaderDxt5(topW, topH, mipBuffers.length);
   const outBuf = Buffer.concat([header, ...mipBuffers]);
-  fs.writeFileSync(ddsPath, outBuf);
+  atomicWriteFileSync(ddsPath, outBuf);
 
   const newBytes = fs.statSync(ddsPath).size;
   if (newBytes <= 128) {
@@ -378,36 +382,52 @@ export function optimizeSkinTgaToDds(skinFolderPath: string, folderName: string)
   let totalOrig = 0;
   let totalNew = 0;
   const convertedFiles: string[] = [];
+  const createdDdsPaths: string[] = [];
   const replacements: { fromName: string; toName: string }[] = [];
 
-  for (const tgaEntry of tgaFiles) {
-    const tgaPath = path.join(skinFolderPath, tgaEntry.name);
-    const ddsName = tgaEntry.name.replace(/\.tga$/i, '.dds');
-    const ddsPath = path.join(skinFolderPath, ddsName);
+  try {
+    for (const tgaEntry of tgaFiles) {
+      const tgaPath = path.join(skinFolderPath, tgaEntry.name);
+      const ddsName = tgaEntry.name.replace(/\.tga$/i, '.dds');
+      const ddsPath = path.join(skinFolderPath, ddsName);
+      const existedBefore = fs.existsSync(ddsPath);
 
-    const { originalBytes, newBytes } = convertTgaFileToDds(tgaPath, ddsPath);
-    totalOrig += originalBytes;
-    totalNew += newBytes;
-    convertedFiles.push(tgaEntry.name);
-    replacements.push({ fromName: tgaEntry.name, toName: ddsName });
-  }
+      const { originalBytes, newBytes } = convertTgaFileToDds(tgaPath, ddsPath);
+      if (!existedBefore) {
+        createdDdsPaths.push(ddsPath);
+      }
+      totalOrig += originalBytes;
+      totalNew += newBytes;
+      convertedFiles.push(tgaEntry.name);
+      replacements.push({ fromName: tgaEntry.name, toName: ddsName });
+    }
 
-  // Update references in all .blk files inside the skin folder
-  for (const blkEntry of blkFiles) {
-    const blkPath = path.join(skinFolderPath, blkEntry.name);
-    let content = fs.readFileSync(blkPath, 'utf8');
-    let changed = false;
-    for (const rep of replacements) {
-      const rx = new RegExp(`(to\\s*:\\s*t\\s*=\\s*")${escapeRegExp(rep.fromName)}(")`, 'gi');
-      const next = content.replace(rx, `$1${rep.toName}$2`);
-      if (next !== content) {
-        content = next;
-        changed = true;
+    // Update references in all .blk files inside the skin folder
+    for (const blkEntry of blkFiles) {
+      const blkPath = path.join(skinFolderPath, blkEntry.name);
+      let content = fs.readFileSync(blkPath, 'utf8');
+      let changed = false;
+      for (const rep of replacements) {
+        const rx = new RegExp(`(to\\s*:\\s*t\\s*=\\s*")${escapeRegExp(rep.fromName)}(")`, 'gi');
+        const next = content.replace(rx, `$1${rep.toName}$2`);
+        if (next !== content) {
+          content = next;
+          changed = true;
+        }
+      }
+      if (changed) {
+        atomicWriteFileSync(blkPath, content, 'utf8');
       }
     }
-    if (changed) {
-      fs.writeFileSync(blkPath, content, 'utf8');
+  } catch (err) {
+    for (const createdPath of createdDdsPaths) {
+      try {
+        if (fs.existsSync(createdPath)) fs.unlinkSync(createdPath);
+      } catch {
+        // ignore rollback error
+      }
     }
+    throw err;
   }
 
   // Delete original .tga ONLY after .dds & .blk succeeded

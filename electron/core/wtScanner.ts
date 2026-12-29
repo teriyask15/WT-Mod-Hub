@@ -4,6 +4,11 @@ import crypto from 'node:crypto';
 import { cloneSkinBlk, detectBlkKind, parseSkinBlk } from './blkParser.ts';
 import { find7zExecutable, sanitizeFolderName } from './archiveInstaller.ts';
 import { generateTextureThumbnail } from './textureThumb.ts';
+import {
+  assertInsideDir,
+  assertSafeNameSegment,
+  sanitizeWindowsName,
+} from './pathSafety.ts';
 import type {
   MetadataStore,
   ModInventory,
@@ -283,17 +288,28 @@ export function scanSkins(
   });
 }
 
+const ALLOWED_THUMB_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp']);
+const MAX_THUMB_BYTES = 20 * 1024 * 1024;
+
 export function setSkinThumbnail(
   folderName: string,
   imagePath: string,
   metadataStore: MetadataStore,
   thumbsDir: string,
 ): string {
+  assertSafeNameSegment(folderName, 'Имя папки скина');
   if (!fs.existsSync(imagePath)) {
     throw new Error(`Файл изображения не найден: ${imagePath}`);
   }
+  const ext = path.extname(imagePath).toLowerCase();
+  if (!ALLOWED_THUMB_EXTS.has(ext)) {
+    throw new Error('Неподдерживаемый формат обложки. Используй .png, .jpg, .jpeg, .webp или .bmp.');
+  }
+  const stat = fs.statSync(imagePath);
+  if (stat.size > MAX_THUMB_BYTES) {
+    throw new Error('Файл обложки слишком большой (максимум 20 МБ).');
+  }
   fs.mkdirSync(thumbsDir, { recursive: true });
-  const ext = path.extname(imagePath).toLowerCase() || '.png';
   const destPath = path.join(thumbsDir, `custom_${crypto.randomUUID()}${ext}`);
   fs.copyFileSync(imagePath, destPath);
   const prev = metadataStore[folderName] || {};
@@ -302,18 +318,19 @@ export function setSkinThumbnail(
 }
 
 export function toggleSkin(wtPath: string, folderName: string, enable: boolean): void {
+  const safeFolder = assertSafeNameSegment(folderName, 'Имя папки скина');
   const { enabledDir, disabledDir } = getSkinsDirs(wtPath);
   const fromRoot = enable ? disabledDir : enabledDir;
   const toRoot = enable ? enabledDir : disabledDir;
-  const src = path.join(fromRoot, folderName);
-  const dest = path.join(toRoot, folderName);
+  const src = assertInsideDir(fromRoot, path.join(fromRoot, safeFolder), 'Путь скина');
+  const dest = assertInsideDir(toRoot, path.join(toRoot, safeFolder), 'Целевой путь скина');
 
   if (!fs.existsSync(src)) {
     throw new Error(`Папка скина не найдена: ${src}`);
   }
   fs.mkdirSync(toRoot, { recursive: true });
   if (fs.existsSync(dest)) {
-    throw new Error(`В целевой папке уже существует скин «${folderName}».`);
+    throw new Error(`В целевой папке уже существует скин «${safeFolder}».`);
   }
   fs.renameSync(src, dest);
 }
@@ -325,24 +342,28 @@ export function renameSkin(
   enabled: boolean,
   metadataStore: MetadataStore,
 ): string {
+  const safeOldName = assertSafeNameSegment(oldName, 'Текущее имя скина');
   const { enabledDir, disabledDir } = getSkinsDirs(wtPath);
   const root = enabled ? enabledDir : disabledDir;
-  const safeNewName = sanitizeFolderName(newName);
-  const src = path.join(root, oldName);
-  const dest = path.join(root, safeNewName);
+  const safeNewName = sanitizeWindowsName(newName, '');
+  if (!safeNewName) {
+    throw new Error('Новое имя скина не может быть пустым.');
+  }
+  const src = assertInsideDir(root, path.join(root, safeOldName), 'Текущий путь скина');
+  const dest = assertInsideDir(root, path.join(root, safeNewName), 'Новый путь скина');
 
   if (!fs.existsSync(src)) {
     throw new Error(`Папка скина не найдена: ${src}`);
   }
-  if (oldName !== safeNewName) {
+  if (safeOldName !== safeNewName) {
     if (fs.existsSync(dest)) {
       throw new Error(`Папка «${safeNewName}» уже существует.`);
     }
     fs.renameSync(src, dest);
   }
 
-  const prevMeta = metadataStore[oldName] || {};
-  delete metadataStore[oldName];
+  const prevMeta = metadataStore[safeOldName] || {};
+  delete metadataStore[safeOldName];
   metadataStore[safeNewName] = { ...prevMeta, title: newName.trim() || safeNewName };
   return safeNewName;
 }
@@ -353,13 +374,14 @@ export function deleteSkin(
   enabled: boolean,
   metadataStore: MetadataStore,
 ): void {
+  const safeFolder = assertSafeNameSegment(folderName, 'Имя папки скина');
   const { enabledDir, disabledDir } = getSkinsDirs(wtPath);
   const root = enabled ? enabledDir : disabledDir;
-  const target = path.join(root, folderName);
+  const target = assertInsideDir(root, path.join(root, safeFolder), 'Путь скина');
   if (fs.existsSync(target)) {
     fs.rmSync(target, { recursive: true, force: true });
   }
-  delete metadataStore[folderName];
+  delete metadataStore[safeFolder];
 }
 
 export function cloneSkinBlkForVehicle(
@@ -369,23 +391,38 @@ export function cloneSkinBlkForVehicle(
   sourceBlkName: string,
   targetVehicleId: string,
 ): string {
+  const safeFolder = assertSafeNameSegment(folderName, 'Имя папки скина');
+  const safeSourceBlk = assertSafeNameSegment(sourceBlkName, 'Имя файла .blk');
   const { enabledDir, disabledDir } = getSkinsDirs(wtPath);
-  const folderPath = path.join(enabled ? enabledDir : disabledDir, folderName);
-  const srcBlkPath = path.join(folderPath, sourceBlkName);
+  const root = enabled ? enabledDir : disabledDir;
+  const folderPath = assertInsideDir(root, path.join(root, safeFolder), 'Папка скина');
+  const srcBlkPath = assertInsideDir(
+    folderPath,
+    path.join(folderPath, safeSourceBlk),
+    'Исходный файл .blk',
+  );
   if (!fs.existsSync(srcBlkPath)) {
-    throw new Error(`Исходный .blk не найден: ${sourceBlkName}`);
+    throw new Error(`Исходный .blk не найден: ${safeSourceBlk}`);
   }
 
-  const cleanTarget = sanitizeFolderName(targetVehicleId).replace(/\.blk$/i, '');
-  if (!cleanTarget) {
+  const cleanTarget = targetVehicleId.trim().replace(/\.blk$/i, '');
+  if (!cleanTarget || !/^[a-z0-9._-]+$/i.test(cleanTarget) || cleanTarget.includes('..')) {
     throw new Error('Укажи корректный ID техники (например, ef_2000_aesa).');
   }
+  const safeTargetId = assertSafeNameSegment(
+    sanitizeFolderName(cleanTarget).replace(/\.blk$/i, ''),
+    'ID техники',
+  );
 
-  const sourceVehicleId = sourceBlkName.replace(/\.blk$/i, '');
+  const sourceVehicleId = safeSourceBlk.replace(/\.blk$/i, '');
   const content = fs.readFileSync(srcBlkPath, 'utf8');
-  const cloned = cloneSkinBlk(content, sourceVehicleId, cleanTarget);
-  const destFileName = `${cleanTarget}.blk`;
-  const destPath = path.join(folderPath, destFileName);
+  const cloned = cloneSkinBlk(content, sourceVehicleId, safeTargetId);
+  const destFileName = `${safeTargetId}.blk`;
+  const destPath = assertInsideDir(
+    folderPath,
+    path.join(folderPath, destFileName),
+    'Целевой файл .blk',
+  );
   fs.writeFileSync(destPath, cloned, 'utf8');
   return destFileName;
 }

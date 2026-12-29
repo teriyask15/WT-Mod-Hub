@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseSkinBlk } from './blkParser.ts';
 import { getSkinsDirs } from './wtScanner.ts';
+import { isInsideDir } from './pathSafety.ts';
 import type { CleanUnusedResult, UnusedSkinFile } from './types.ts';
 
 function scanRoot(rootDir: string, enabled: boolean, out: UnusedSkinFile[]): void {
@@ -84,7 +85,7 @@ export function cleanUnusedSkinFiles(wtPath: string, targetPaths: string[]): Cle
     const resolved = path.resolve(p);
     const lower = resolved.toLowerCase();
     if (!lower.endsWith('.dds') && !lower.endsWith('.tga')) continue;
-    if (!allowedRoots.some((root) => resolved.startsWith(root + path.sep))) continue;
+    if (!allowedRoots.some((root) => isInsideDir(root, resolved))) continue;
     if (!fs.existsSync(resolved)) continue;
 
     try {

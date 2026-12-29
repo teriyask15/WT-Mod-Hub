@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ConfigStatus } from './types.ts';
+import { atomicWriteFileSync } from './pathSafety.ts';
 
 function getPaths(wtPath: string) {
   const configPath = path.join(wtPath, 'config.blk');
@@ -86,7 +87,7 @@ function setBoolInBlock(
     lines.push(`${blockName}{`, `  ${keyName}:b=${boolStr}`, '}');
   }
 
-  fs.writeFileSync(configPath, lines.join(eol), 'utf8');
+  atomicWriteFileSync(configPath, lines.join(eol), 'utf8');
   return readConfigStatus(wtPath);
 }
 
@@ -177,6 +178,16 @@ export function setTestLocalization(wtPath: string, enabled: boolean): ConfigSta
 }
 
 export function setCustomHangar(wtPath: string, hangarBlkRelPath: string | null): ConfigStatus {
+  if (hangarBlkRelPath !== null) {
+    const normalized = hangarBlkRelPath.replace(/\\/g, '/');
+    if (
+      /[\r\n"\0]/.test(hangarBlkRelPath) ||
+      normalized.split('/').some((seg) => seg === '..')
+    ) {
+      throw new Error('Недопустимый путь к файлу ангара.');
+    }
+  }
+
   const { configPath } = getPaths(wtPath);
   ensureConfigBackup(wtPath);
 
@@ -207,6 +218,6 @@ export function setCustomHangar(wtPath: string, hangarBlkRelPath: string | null)
     filtered.unshift(`hangarBlk:t="${hangarBlkRelPath.replace(/\\/g, '/')}"`);
   }
 
-  fs.writeFileSync(configPath, filtered.join(eol), 'utf8');
+  atomicWriteFileSync(configPath, filtered.join(eol), 'utf8');
   return readConfigStatus(wtPath);
 }

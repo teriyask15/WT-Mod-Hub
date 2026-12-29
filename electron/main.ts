@@ -58,6 +58,13 @@ import {
   saveKillMessages,
 } from './core/killMessages.ts';
 import { parseSightBlk } from './core/sightParser.ts';
+import {
+  assertInsideDir,
+  atomicWriteFileSync,
+  isInsideDir,
+  isSameOrInsideDir,
+  sanitizeWindowsName,
+} from './core/pathSafety.ts';
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -131,8 +138,7 @@ function loadSettings(): AppSettings {
 }
 
 function saveSettings(settings: AppSettings) {
-  fs.mkdirSync(app.getPath('userData'), { recursive: true });
-  fs.writeFileSync(getSettingsPath(), JSON.stringify(settings, null, 2), 'utf8');
+  atomicWriteFileSync(getSettingsPath(), JSON.stringify(settings, null, 2), 'utf8');
 }
 
 function loadMetadata(): MetadataStore {
@@ -148,8 +154,7 @@ function loadMetadata(): MetadataStore {
 }
 
 function saveMetadata(store: MetadataStore) {
-  fs.mkdirSync(app.getPath('userData'), { recursive: true });
-  fs.writeFileSync(getMetadataPath(), JSON.stringify(store, null, 2), 'utf8');
+  atomicWriteFileSync(getMetadataPath(), JSON.stringify(store, null, 2), 'utf8');
 }
 
 function emitDownloadUpdate(payload: DownloadProgress) {
@@ -266,15 +271,31 @@ function createSystemTray() {
   }
 }
 
-function downloadImageToFile(urlStr: string): Promise<string | undefined> {
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_IMAGE_REDIRECTS = 5;
+
+function downloadImageToFile(
+  urlStr: string,
+  redirectsLeft = MAX_IMAGE_REDIRECTS,
+): Promise<string | undefined> {
   return new Promise((resolve) => {
     try {
+      if (redirectsLeft <= 0) return resolve(undefined);
       if (!urlStr || !/^https?:\/\//i.test(urlStr)) return resolve(undefined);
       const client = urlStr.startsWith('https:') ? https : http;
       const req = client.get(urlStr, { timeout: 10000 }, (res) => {
         if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume();
-          resolve(downloadImageToFile(res.headers.location));
+          try {
+            const nextUrl = new URL(res.headers.location, urlStr);
+            if (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') {
+              resolve(undefined);
+              return;
+            }
+            resolve(downloadImageToFile(nextUrl.toString(), redirectsLeft - 1));
+          } catch {
+            resolve(undefined);
+          }
           return;
         }
         if (res.statusCode !== 200) {
@@ -282,7 +303,12 @@ function downloadImageToFile(urlStr: string): Promise<string | undefined> {
           resolve(undefined);
           return;
         }
-        const contentType = String(res.headers['content-type'] || '');
+        const contentType = String(res.headers['content-type'] || '').toLowerCase();
+        if (!contentType.startsWith('image/')) {
+          res.resume();
+          resolve(undefined);
+          return;
+        }
         const ext = contentType.includes('png')
           ? '.png'
           : contentType.includes('webp')
@@ -291,15 +317,32 @@ function downloadImageToFile(urlStr: string): Promise<string | undefined> {
         const fileName = `${crypto.randomUUID()}${ext}`;
         const destPath = path.join(getThumbnailsDir(), fileName);
         const ws = fs.createWriteStream(destPath);
+        let received = 0;
+        let aborted = false;
+
+        const fail = () => {
+          if (aborted) return;
+          aborted = true;
+          req.destroy();
+          ws.destroy();
+          try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch { /* ignore */ }
+          resolve(undefined);
+        };
+
+        res.on('data', (chunk: Buffer) => {
+          received += chunk.length;
+          if (received > MAX_IMAGE_BYTES) {
+            fail();
+          }
+        });
+        res.on('error', fail);
         res.pipe(ws);
         ws.on('finish', () => {
+          if (aborted) return;
           ws.close();
           resolve(destPath);
         });
-        ws.on('error', () => {
-          try { fs.unlinkSync(destPath); } catch { /* ignore */ }
-          resolve(undefined);
-        });
+        ws.on('error', fail);
       });
       req.on('error', () => resolve(undefined));
       req.on('timeout', () => {
@@ -317,14 +360,20 @@ function setupWtLiveDownloadInterceptor() {
   wtSession.removeAllListeners('will-download');
 
   wtSession.on('will-download', (_event, item) => {
-    const filename = item.getFilename() || 'mod_archive.zip';
+    const rawFilename = item.getFilename() || 'mod_archive.zip';
+    const filename = sanitizeWindowsName(path.basename(rawFilename), 'mod_archive.zip');
     const lower = filename.toLowerCase();
     if (!DOWNLOADABLE_EXTS.some((ext) => lower.endsWith(ext))) {
       return;
     }
 
     const id = crypto.randomUUID();
-    const savePath = path.join(getTempDownloadsDir(), `${id}_${filename}`);
+    const tempDir = getTempDownloadsDir();
+    const savePath = assertInsideDir(
+      tempDir,
+      path.join(tempDir, `${id}_${filename}`),
+      'Путь временной загрузки',
+    );
     item.setSavePath(savePath);
 
     const capturedContext: WtLivePageContext = { ...latestPageContext };
@@ -599,7 +648,8 @@ function registerIpcHandlers() {
   ipcMain.handle('skins:optimizeTga', (_e, folderName: string, enabled: boolean) => {
     const { wtPath } = loadSettings();
     const { enabledDir, disabledDir } = getSkinsDirs(wtPath);
-    const folderPath = path.join(enabled ? enabledDir : disabledDir, folderName);
+    const root = enabled ? enabledDir : disabledDir;
+    const folderPath = assertInsideDir(root, path.join(root, folderName), 'Папка скина');
     const result = optimizeSkinTgaToDds(folderPath, folderName);
     return { result, skins: scanSkins(wtPath, loadMetadata(), getThumbnailsDir()) };
   });
@@ -687,9 +737,28 @@ function registerIpcHandlers() {
 
   ipcMain.handle('mods:deleteFile', (_e, fullPath: string) => {
     const { wtPath } = loadSettings();
+    if (!wtPath) {
+      throw new Error('Не указана папка War Thunder.');
+    }
     const resolvedTarget = path.resolve(fullPath);
-    const resolvedWt = path.resolve(wtPath);
-    if (!wtPath || !resolvedTarget.startsWith(resolvedWt)) {
+    const lowerName = path.basename(resolvedTarget).toLowerCase();
+    const lowerExt = path.extname(lowerName);
+    const allowedDirs = [
+      path.join(wtPath, 'UserSkins'),
+      path.join(wtPath, '_wtmodhub_disabled'),
+      path.join(wtPath, 'sound', 'mod'),
+      path.join(wtPath, 'UserSights'),
+      path.join(wtPath, 'UserMissions'),
+    ];
+    const inAllowedSubdir = allowedDirs.some((d) => isInsideDir(d, resolvedTarget));
+    const isHangarBlkInRoot =
+      isInsideDir(wtPath, resolvedTarget) &&
+      path.dirname(resolvedTarget).toLowerCase() === path.resolve(wtPath).toLowerCase() &&
+      lowerExt === '.blk' &&
+      lowerName !== 'config.blk' &&
+      lowerName !== 'config.blk.wtmodhub.bak';
+
+    if ((!inAllowedSubdir && !isHangarBlkInRoot) || lowerExt === '.exe' || lowerExt === '.dll') {
       throw new Error('Недопустимый путь для удаления.');
     }
     if (fs.existsSync(resolvedTarget)) {
@@ -701,10 +770,17 @@ function registerIpcHandlers() {
   // Sight parser
   ipcMain.handle('sights:parse', (_e, fullPath: string) => {
     const { wtPath } = loadSettings();
-    const resolvedTarget = path.resolve(fullPath);
-    const resolvedWt = path.resolve(wtPath);
-    if (!wtPath || !resolvedTarget.startsWith(resolvedWt)) {
-      throw new Error('Недопустимый путь к прицелу.');
+    if (!wtPath) {
+      throw new Error('Не указана папка War Thunder.');
+    }
+    const sightsDir = path.join(wtPath, 'UserSights');
+    const resolvedTarget = assertInsideDir(sightsDir, fullPath, 'Путь к прицелу');
+    if (path.extname(resolvedTarget).toLowerCase() !== '.blk') {
+      throw new Error('Поддерживаются только файлы прицелов .blk.');
+    }
+    const stat = fs.statSync(resolvedTarget);
+    if (stat.size > 5 * 1024 * 1024) {
+      throw new Error('Файл прицела слишком большой.');
     }
     return parseSightBlk(resolvedTarget);
   });
@@ -805,10 +881,31 @@ function registerIpcHandlers() {
 
   ipcMain.handle('shell:openPath', async (_e, targetPath: string) => {
     if (!targetPath) return;
-    if (!fs.existsSync(targetPath)) {
-      fs.mkdirSync(targetPath, { recursive: true });
+    const { wtPath } = loadSettings();
+    const userData = app.getPath('userData');
+    const resolved = path.resolve(targetPath);
+
+    const allowedByWt = Boolean(wtPath) && isSameOrInsideDir(wtPath, resolved);
+    const allowedByUserData = isSameOrInsideDir(userData, resolved);
+    if (!allowedByWt && !allowedByUserData) {
+      throw new Error('Открытие произвольной папки за пределами War Thunder запрещено.');
     }
-    await shell.openPath(targetPath);
+
+    if (!fs.existsSync(resolved)) {
+      if (allowedByWt && fs.existsSync(wtPath)) {
+        const autoCreateTargets = [
+          path.join(wtPath, 'UserSkins'),
+          path.join(wtPath, 'UserSights'),
+          path.join(wtPath, 'UserMissions'),
+          path.join(wtPath, 'sound', 'mod'),
+        ];
+        if (autoCreateTargets.some((d) => path.resolve(d).toLowerCase() === resolved.toLowerCase())) {
+          fs.mkdirSync(resolved, { recursive: true });
+        }
+      }
+      if (!fs.existsSync(resolved)) return;
+    }
+    await shell.openPath(resolved);
   });
 
   ipcMain.handle('shell:openExternal', async (_e, url: string) => {
@@ -870,30 +967,51 @@ function createWindow() {
   });
 }
 
-app.whenReady().then(() => {
-  updater = new BackgroundUpdater(
-    app.getVersion(),
-    getUserDataPath('updates'),
-    (state) => emitUpdaterStatus(state),
-    () => {
-      isQuitting = true;
-      app.quit();
-    },
-  );
-  setupWtLiveDownloadInterceptor();
-  registerIpcHandlers();
-  createWindow();
-  createSystemTray();
-  syncDownloadsWatcher();
-  syncUpdaterSchedule();
-  startWtProcessMonitor();
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    showAndFocusWindow();
   });
-});
+
+  app.on('web-contents-created', (_event, contents) => {
+    contents.on('will-attach-webview', (event, webPreferences, params) => {
+      delete webPreferences.preload;
+      webPreferences.nodeIntegration = false;
+      webPreferences.contextIsolation = true;
+      const src = String(params.src || '');
+      if (src && !/^https:\/\/live\.warthunder\.com(\/|$)/i.test(src)) {
+        event.preventDefault();
+      }
+    });
+  });
+
+  app.whenReady().then(() => {
+    updater = new BackgroundUpdater(
+      app.getVersion(),
+      getUserDataPath('updates'),
+      (state) => emitUpdaterStatus(state),
+      () => {
+        isQuitting = true;
+        app.quit();
+      },
+    );
+    setupWtLiveDownloadInterceptor();
+    registerIpcHandlers();
+    createWindow();
+    createSystemTray();
+    syncDownloadsWatcher();
+    syncUpdaterSchedule();
+    startWtProcessMonitor();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  });
+}
 
 app.on('before-quit', () => {
   isQuitting = true;
