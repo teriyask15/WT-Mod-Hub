@@ -486,4 +486,19 @@ drawTexts{
     assert.equal(parsed.distances.length, 2);
     assert.equal(parsed.texts[0].text, 'RANGE');
   });
+
+  it('ensures every ipcRenderer.invoke channel in preload.ts is registered in main.ts', () => {
+    const preload = fs.readFileSync(path.resolve('electron/preload.ts'), 'utf8');
+    const main = fs.readFileSync(path.resolve('electron/main.ts'), 'utf8');
+
+    const invoked = Array.from(preload.matchAll(/ipcRenderer\.invoke\(\s*'([^']+)'/g)).map(
+      (m) => m[1],
+    );
+    const handled = new Set(
+      Array.from(main.matchAll(/ipcMain\.handle\(\s*'([^']+)'/g)).map((m) => m[1]),
+    );
+
+    const missing = invoked.filter((ch) => !handled.has(ch));
+    assert.deepEqual(missing, [], `Missing ipcMain.handle for: ${missing.join(', ')}`);
+  });
 });

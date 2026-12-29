@@ -89,7 +89,7 @@ export function isGenericSiteTitle(title?: string): boolean {
   const trimmed = title.trim();
   if (!trimmed) return true;
   return /^(wt live|war thunder live)\s*([/|\-—]|$)/i.test(trimmed) ||
-    /^(camouflages|sights|sounds|locations|missions)$/i.test(trimmed);
+    /^(camouflages|sights|sounds|locations|missions|download|скачать|file|archive|attachment)$/i.test(trimmed);
 }
 
 export interface InstallOptions {

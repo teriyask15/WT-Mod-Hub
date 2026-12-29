@@ -93,7 +93,10 @@ export const WtLiveTab: React.FC<WtLiveTabProps> = ({ visible }) => {
             let img = (imgEl && (imgEl.getAttribute('src') || imgEl.getAttribute('data-src'))) || '';
             if (img && img.startsWith('//')) img = 'https:' + img;
             if (img && img.startsWith('/')) img = location.origin + img;
-            const title = ((titleEl && titleEl.textContent) || '').replace(/\\s+/g, ' ').trim();
+            let title = ((titleEl && titleEl.textContent) || '').replace(/\\s+/g, ' ').trim();
+            if (/^(download|скачать|camouflages|sights|sounds|locations|missions)$/i.test(title)) {
+              title = '';
+            }
             console.log('__WTMODHUB_CTX__:' + JSON.stringify({ title, imageUrl: img, pageUrl: location.href }));
           }, true);
         })()

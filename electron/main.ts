@@ -462,6 +462,20 @@ function registerIpcHandlers() {
     return next;
   });
 
+  ipcMain.handle('settings:detectWtPath', () => {
+    const found = detectWarThunderPath();
+    if (found) {
+      const prev = loadSettings();
+      saveSettings({ ...prev, wtPath: found });
+    }
+    return validateWtPath(found);
+  });
+
+  ipcMain.handle('settings:validate', (_e, wtPath?: string) => {
+    const target = wtPath ?? loadSettings().wtPath;
+    return validateWtPath(target);
+  });
+
   ipcMain.handle('updater:getStatus', () => updater?.getState() || null);
   ipcMain.handle('updater:check', async () => {
     if (!updater) return null;
