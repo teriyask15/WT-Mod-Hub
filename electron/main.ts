@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell, Tray } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import https from 'node:https';
@@ -32,6 +32,7 @@ import {
   restoreConfigBackup,
   setCustomHangar,
   setSoundModEnabled,
+  setTestLocalization,
 } from './core/configBlk.ts';
 import { installArchiveToWt } from './core/archiveInstaller.ts';
 import { optimizeSkinTgaToDds } from './core/tgaToDds.ts';
@@ -49,10 +50,22 @@ import {
 } from './core/profiles.ts';
 import { DownloadsWatcher } from './core/downloadsWatcher.ts';
 import { BackgroundUpdater } from './core/updater.ts';
+import { isWarThunderRunning } from './core/wtProcess.ts';
+import { cleanUnusedSkinFiles, scanUnusedSkinFiles } from './core/skinCleaner.ts';
+import {
+  readKillMessages,
+  restoreKillMessages,
+  saveKillMessages,
+} from './core/killMessages.ts';
+import { parseSightBlk } from './core/sightParser.ts';
 
 let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
 let downloadsWatcher: DownloadsWatcher | null = null;
 let updater: BackgroundUpdater | null = null;
+let wtProcessTimer: NodeJS.Timeout | null = null;
+let lastWtRunning = false;
 let latestPageContext: WtLivePageContext = {};
 
 const DOWNLOADABLE_EXTS = ['.zip', '.rar', '.7z', '.bank'];
@@ -99,6 +112,7 @@ function loadSettings(): AppSettings {
           wtPath: parsed.wtPath,
           watchDownloads: parsed.watchDownloads !== false,
           autoUpdate: parsed.autoUpdate !== false,
+          minimizeToTray: parsed.minimizeToTray !== false,
         };
       }
     }
@@ -106,7 +120,12 @@ function loadSettings(): AppSettings {
     // ignore corrupt settings
   }
   const detected = detectWarThunderPath();
-  const settings: AppSettings = { wtPath: detected, watchDownloads: true, autoUpdate: true };
+  const settings: AppSettings = {
+    wtPath: detected,
+    watchDownloads: true,
+    autoUpdate: true,
+    minimizeToTray: true,
+  };
   saveSettings(settings);
   return settings;
 }
@@ -157,13 +176,9 @@ function emitUpdaterStatus(state: UpdateState) {
   }
 }
 
-function syncUpdaterSchedule() {
-  if (!updater) return;
-  const settings = loadSettings();
-  if (settings.autoUpdate !== false) {
-    updater.startSchedule();
-  } else {
-    updater.stopSchedule();
+function emitWtRunningStatus(running: boolean) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('wt:runningStatus', running);
   }
 }
 
@@ -178,6 +193,76 @@ function syncDownloadsWatcher() {
     downloadsWatcher.start();
   } else if (downloadsWatcher) {
     downloadsWatcher.stop();
+  }
+}
+
+function syncUpdaterSchedule() {
+  if (!updater) return;
+  const settings = loadSettings();
+  if (settings.autoUpdate !== false) {
+    updater.startSchedule();
+  } else {
+    updater.stopSchedule();
+  }
+}
+
+function startWtProcessMonitor() {
+  const poll = async () => {
+    const running = await isWarThunderRunning();
+    if (running !== lastWtRunning) {
+      lastWtRunning = running;
+      emitWtRunningStatus(running);
+    }
+  };
+  poll();
+  wtProcessTimer = setInterval(poll, 5000);
+}
+
+function showAndFocusWindow() {
+  if (!mainWindow) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function createSystemTray() {
+  const iconCandidate = path.join(__dirname, '../build/icon.ico');
+  if (!fs.existsSync(iconCandidate)) return;
+
+  try {
+    tray = new Tray(iconCandidate);
+    tray.setToolTip('WT Mod Hub');
+
+    const contextMenu = Menu.buildFromTemplate([
+      {
+        label: 'Открыть WT Mod Hub',
+        click: () => showAndFocusWindow(),
+      },
+      {
+        label: 'Проверить обновления',
+        click: () => {
+          updater?.checkAndDownloadInBackground().catch(() => {});
+          showAndFocusWindow();
+        },
+      },
+      { type: 'separator' },
+      {
+        label: 'Выход',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ]);
+
+    tray.setContextMenu(contextMenu);
+    tray.on('click', () => showAndFocusWindow());
+    tray.on('double-click', () => showAndFocusWindow());
+  } catch {
+    tray = null;
   }
 }
 
@@ -344,6 +429,8 @@ function setupWtLiveDownloadInterceptor() {
 }
 
 function registerIpcHandlers() {
+  ipcMain.handle('wt:isRunning', () => isWarThunderRunning());
+
   ipcMain.handle('settings:get', () => loadSettings());
 
   ipcMain.handle('settings:setWtPath', (_e, newPath: string) => {
@@ -368,27 +455,21 @@ function registerIpcHandlers() {
     return next;
   });
 
+  ipcMain.handle('settings:setMinimizeToTray', (_e, enabled: boolean) => {
+    const prev = loadSettings();
+    const next: AppSettings = { ...prev, minimizeToTray: enabled };
+    saveSettings(next);
+    return next;
+  });
+
   ipcMain.handle('updater:getStatus', () => updater?.getState() || null);
   ipcMain.handle('updater:check', async () => {
     if (!updater) return null;
     return updater.checkAndDownloadInBackground();
   });
   ipcMain.handle('updater:install', () => {
+    isQuitting = true;
     return updater?.installDownloadedUpdate() || false;
-  });
-
-  ipcMain.handle('settings:detectWtPath', () => {
-    const found = detectWarThunderPath();
-    if (found) {
-      const prev = loadSettings();
-      saveSettings({ ...prev, wtPath: found });
-    }
-    return validateWtPath(found);
-  });
-
-  ipcMain.handle('settings:validate', (_e, wtPath?: string) => {
-    const target = wtPath ?? loadSettings().wtPath;
-    return validateWtPath(target);
   });
 
   ipcMain.handle('dialog:pickFolder', async () => {
@@ -446,6 +527,37 @@ function registerIpcHandlers() {
     return scanSkins(wtPath, loadMetadata(), getThumbnailsDir());
   });
 
+  ipcMain.handle(
+    'skins:bulkToggle',
+    (_e, items: { folderName: string; enabled: boolean }[], targetEnable: boolean) => {
+      const { wtPath } = loadSettings();
+      for (const item of items) {
+        if (item.enabled !== targetEnable) {
+          try {
+            toggleSkin(wtPath, item.folderName, targetEnable);
+          } catch {
+            // ignore individual errors
+          }
+        }
+      }
+      return scanSkins(wtPath, loadMetadata(), getThumbnailsDir());
+    },
+  );
+
+  ipcMain.handle('skins:bulkDelete', (_e, items: { folderName: string; enabled: boolean }[]) => {
+    const { wtPath } = loadSettings();
+    const metadata = loadMetadata();
+    for (const item of items) {
+      try {
+        deleteSkin(wtPath, item.folderName, item.enabled, metadata);
+      } catch {
+        // ignore individual errors
+      }
+    }
+    saveMetadata(metadata);
+    return scanSkins(wtPath, metadata, getThumbnailsDir());
+  });
+
   ipcMain.handle('skins:rename', (_e, oldName: string, newName: string, enabled: boolean) => {
     const { wtPath } = loadSettings();
     const metadata = loadMetadata();
@@ -487,6 +599,22 @@ function registerIpcHandlers() {
       results.push(optimizeSkinTgaToDds(skin.folderPath, skin.folderName));
     }
     return { results, skins: scanSkins(wtPath, loadMetadata(), getThumbnailsDir()) };
+  });
+
+  ipcMain.handle('skins:scanUnused', () => {
+    const { wtPath } = loadSettings();
+    if (!wtPath || !fs.existsSync(wtPath)) return [];
+    return scanUnusedSkinFiles(wtPath);
+  });
+
+  ipcMain.handle('skins:cleanUnused', (_e, paths: string[]) => {
+    const { wtPath } = loadSettings();
+    const result = cleanUnusedSkinFiles(wtPath, paths);
+    return {
+      result,
+      skins: scanSkins(wtPath, loadMetadata(), getThumbnailsDir()),
+      unused: scanUnusedSkinFiles(wtPath),
+    };
   });
 
   ipcMain.handle(
@@ -556,6 +684,17 @@ function registerIpcHandlers() {
     return scanOtherMods(wtPath);
   });
 
+  // Sight parser
+  ipcMain.handle('sights:parse', (_e, fullPath: string) => {
+    const { wtPath } = loadSettings();
+    const resolvedTarget = path.resolve(fullPath);
+    const resolvedWt = path.resolve(wtPath);
+    if (!wtPath || !resolvedTarget.startsWith(resolvedWt)) {
+      throw new Error('Недопустимый путь к прицелу.');
+    }
+    return parseSightBlk(resolvedTarget);
+  });
+
   // Sound Packs
   ipcMain.handle('soundPacks:list', () => {
     const { wtPath } = loadSettings();
@@ -599,6 +738,25 @@ function registerIpcHandlers() {
     return deleteProfile(profileId, getProfilesPath());
   });
 
+  // Kill messages (lang/menu.csv)
+  ipcMain.handle('killMsg:read', () => {
+    const { wtPath } = loadSettings();
+    return readKillMessages(wtPath);
+  });
+
+  ipcMain.handle(
+    'killMsg:save',
+    (_e, updates: Record<string, { ru?: string; en?: string }>) => {
+      const { wtPath } = loadSettings();
+      return saveKillMessages(wtPath, updates);
+    },
+  );
+
+  ipcMain.handle('killMsg:restore', () => {
+    const { wtPath } = loadSettings();
+    return restoreKillMessages(wtPath);
+  });
+
   // config.blk
   ipcMain.handle('config:get', () => {
     const { wtPath } = loadSettings();
@@ -608,6 +766,11 @@ function registerIpcHandlers() {
   ipcMain.handle('config:setSoundMod', (_e, enabled: boolean) => {
     const { wtPath } = loadSettings();
     return setSoundModEnabled(wtPath, enabled);
+  });
+
+  ipcMain.handle('config:setTestLocalization', (_e, enabled: boolean) => {
+    const { wtPath } = loadSettings();
+    return setTestLocalization(wtPath, enabled);
   });
 
   ipcMain.handle('config:setHangar', (_e, hangarBlkRelPath: string | null) => {
@@ -643,7 +806,7 @@ function registerIpcHandlers() {
   ipcMain.handle('shell:openWtSubdir', async (_e, subdir: string) => {
     const { wtPath } = loadSettings();
     if (!wtPath) return;
-    const allowed = new Set(['UserSkins', 'UserSights', 'UserMissions', 'sound/mod', '']);
+    const allowed = new Set(['UserSkins', 'UserSights', 'UserMissions', 'sound/mod', 'lang', '']);
     if (!allowed.has(subdir)) return;
     const target = subdir ? path.join(wtPath, subdir) : wtPath;
     if (!fs.existsSync(target)) {
@@ -680,6 +843,14 @@ function createWindow() {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
 
+  mainWindow.on('close', (e) => {
+    const settings = loadSettings();
+    if (!isQuitting && settings.minimizeToTray !== false && tray) {
+      e.preventDefault();
+      mainWindow?.hide();
+    }
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -690,13 +861,18 @@ app.whenReady().then(() => {
     app.getVersion(),
     getUserDataPath('updates'),
     (state) => emitUpdaterStatus(state),
-    () => app.quit(),
+    () => {
+      isQuitting = true;
+      app.quit();
+    },
   );
   setupWtLiveDownloadInterceptor();
   registerIpcHandlers();
   createWindow();
+  createSystemTray();
   syncDownloadsWatcher();
   syncUpdaterSchedule();
+  startWtProcessMonitor();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -706,12 +882,17 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  isQuitting = true;
   downloadsWatcher?.stop();
   updater?.stopSchedule();
+  if (wtProcessTimer) {
+    clearInterval(wtProcessTimer);
+    wtProcessTimer = null;
+  }
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (process.platform !== 'darwin' && isQuitting) {
     app.quit();
   }
 });

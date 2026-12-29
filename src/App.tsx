@@ -4,10 +4,12 @@ import type {
   ConfigStatus,
   DetectedDownload,
   DownloadProgress,
+  KillMessagesState,
   ModInventory,
   ModProfile,
   SkinEntry,
   SoundPackEntry,
+  UnusedSkinFile,
   UpdateState,
   WtValidation,
 } from '../electron/core/types.ts';
@@ -18,26 +20,32 @@ import { ProfilesTab } from './components/ProfilesTab.tsx';
 import { SettingsTab } from './components/SettingsTab.tsx';
 import { DownloadToast } from './components/DownloadToast.tsx';
 import { applyTheme, loadSavedTheme, THEMES, type ThemeId } from './themes.ts';
+import { loadSavedLang, saveLang, t, type Lang, type TranslationKey } from './i18n.ts';
 import { formatBytes } from './utils/format.ts';
 
 type TabId = 'live' | 'skins' | 'mods' | 'profiles' | 'settings';
 
-const NAV_ITEMS: { id: TabId; label: string; icon: React.ReactNode }[] = [
-  { id: 'live', label: 'Каталог WT Live', icon: <Globe className="w-4 h-4" /> },
-  { id: 'skins', label: 'Мои скины', icon: <Layers className="w-4 h-4" /> },
-  { id: 'mods', label: 'Моды и Конфиг', icon: <SlidersHorizontal className="w-4 h-4" /> },
-  { id: 'profiles', label: 'Профили', icon: <Bookmark className="w-4 h-4" /> },
-  { id: 'settings', label: 'Настройки', icon: <Settings className="w-4 h-4" /> },
+const NAV_ITEMS: { id: TabId; labelKey: TranslationKey; icon: React.ReactNode }[] = [
+  { id: 'live', labelKey: 'nav_live', icon: <Globe className="w-4 h-4" /> },
+  { id: 'skins', labelKey: 'nav_skins', icon: <Layers className="w-4 h-4" /> },
+  { id: 'mods', labelKey: 'nav_mods', icon: <SlidersHorizontal className="w-4 h-4" /> },
+  { id: 'profiles', labelKey: 'nav_profiles', icon: <Bookmark className="w-4 h-4" /> },
+  { id: 'settings', labelKey: 'nav_settings', icon: <Settings className="w-4 h-4" /> },
 ];
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('skins');
   const [theme, setTheme] = useState<ThemeId>(() => loadSavedTheme());
+  const [lang, setLang] = useState<Lang>(() => loadSavedLang());
   const [skins, setSkins] = useState<SkinEntry[]>([]);
+  const [unusedFiles, setUnusedFiles] = useState<UnusedSkinFile[]>([]);
   const [soundPacks, setSoundPacks] = useState<SoundPackEntry[]>([]);
   const [profiles, setProfiles] = useState<ModProfile[]>([]);
+  const [killMessages, setKillMessages] = useState<KillMessagesState | null>(null);
+  const [wtRunning, setWtRunning] = useState(false);
   const [watchDownloads, setWatchDownloads] = useState(true);
   const [autoUpdate, setAutoUpdate] = useState(true);
+  const [minimizeToTray, setMinimizeToTray] = useState(true);
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
   const [inventory, setInventory] = useState<ModInventory>({
     sounds: [],
@@ -54,8 +62,13 @@ export default function App() {
     applyTheme(theme);
   }, [theme]);
 
+  const handleChangeLang = (next: Lang) => {
+    setLang(next);
+    saveLang(next);
+  };
+
   const activeNavIndex = NAV_ITEMS.findIndex((i) => i.id === activeTab);
-  const activeThemeIndex = THEMES.findIndex((t) => t.id === theme);
+  const activeThemeIndex = THEMES.findIndex((tDef) => tDef.id === theme);
   const activeThemeDef = THEMES[activeThemeIndex] || THEMES[0];
 
   const pushToast = useCallback((toast: DownloadProgress) => {
@@ -71,46 +84,50 @@ export default function App() {
   }, []);
 
   const refreshAll = useCallback(async () => {
-    const [val, s, inv, cfg, packs, profs, settings, upd] = await Promise.all([
-      window.wtApi.validateWtPath(),
-      window.wtApi.listSkins(),
-      window.wtApi.scanOtherMods(),
-      window.wtApi.getConfig(),
-      window.wtApi.listSoundPacks(),
-      window.wtApi.listProfiles(),
-      window.wtApi.getSettings(),
-      window.wtApi.getUpdateStatus(),
-    ]);
+    const [val, s, unused, inv, cfg, packs, profs, settings, upd, km, running] =
+      await Promise.all([
+        window.wtApi.validateWtPath(),
+        window.wtApi.listSkins(),
+        window.wtApi.scanUnusedSkinFiles(),
+        window.wtApi.scanOtherMods(),
+        window.wtApi.getConfig(),
+        window.wtApi.listSoundPacks(),
+        window.wtApi.listProfiles(),
+        window.wtApi.getSettings(),
+        window.wtApi.getUpdateStatus(),
+        window.wtApi.readKillMessages(),
+        window.wtApi.isWtRunning(),
+      ]);
     setValidation(val);
     setSkins(s);
+    setUnusedFiles(unused);
     setInventory(inv);
     setConfig(cfg);
     setSoundPacks(packs);
     setProfiles(profs);
     setWatchDownloads(settings.watchDownloads !== false);
     setAutoUpdate(settings.autoUpdate !== false);
+    setMinimizeToTray(settings.minimizeToTray !== false);
     if (upd) setUpdateState(upd);
+    setKillMessages(km);
+    setWtRunning(running);
   }, []);
 
   useEffect(() => {
     refreshAll();
-    const offDownload = window.wtApi.onDownloadUpdate((payload) => {
-      pushToast(payload);
-    });
-    const offInstall = window.wtApi.onInstallCompleted(() => {
-      refreshAll();
-    });
+    const offDownload = window.wtApi.onDownloadUpdate((payload) => pushToast(payload));
+    const offInstall = window.wtApi.onInstallCompleted(() => refreshAll());
     const offExternal = window.wtApi.onExternalDownloadDetected((item) => {
       setDetectedDownloads((prev) => [item, ...prev].slice(0, 4));
     });
-    const offUpdater = window.wtApi.onUpdaterStatus((state) => {
-      setUpdateState(state);
-    });
+    const offUpdater = window.wtApi.onUpdaterStatus((state) => setUpdateState(state));
+    const offRunning = window.wtApi.onWtRunningStatus((running) => setWtRunning(running));
     return () => {
       offDownload();
       offInstall();
       offExternal();
       offUpdater();
+      offRunning();
     };
   }, [refreshAll, pushToast]);
 
@@ -165,7 +182,7 @@ export default function App() {
       className="flex h-screen w-screen overflow-hidden theme-transition"
       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
     >
-      {/* Sidebar — Linear precision hairline aesthetic */}
+      {/* Sidebar */}
       <aside
         className="w-60 shrink-0 flex flex-col border-r theme-transition relative"
         style={{
@@ -173,7 +190,7 @@ export default function App() {
           borderColor: 'var(--border-subtle)',
         }}
       >
-        {/* Brand */}
+        {/* Brand + RU/EN */}
         <div
           className="px-4 py-5 border-b flex items-center gap-3"
           style={{ borderColor: 'var(--border-subtle)' }}
@@ -187,7 +204,7 @@ export default function App() {
           >
             <Plane className="w-[18px] h-[18px] -rotate-45" style={{ color: 'var(--accent-fg)' }} />
           </div>
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
               <p className="text-sm font-extrabold tracking-tight leading-none">WT Mod Hub</p>
               <span
@@ -195,13 +212,27 @@ export default function App() {
                 style={{ backgroundColor: 'var(--accent)' }}
               />
             </div>
-            <p className="text-[10px] mt-1 font-mono tracking-wide" style={{ color: 'var(--text-muted)' }}>
-              v0.2 · OPEN UI
-            </p>
+            <div className="flex items-center justify-between mt-1">
+              <p className="text-[10px] font-mono tracking-wide" style={{ color: 'var(--text-muted)' }}>
+                v{updateState?.currentVersion || '0.3.0'}
+              </p>
+              <button
+                onClick={() => handleChangeLang(lang === 'ru' ? 'en' : 'ru')}
+                className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded border pressable"
+                style={{
+                  backgroundColor: 'var(--bg-inset)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+                title="Switch RU / EN"
+              >
+                {lang}
+              </button>
+            </div>
           </div>
         </div>
 
-        {/* Navigation with smoothly sliding active indicator */}
+        {/* Navigation */}
         <nav className="flex-1 p-3">
           <div className="relative space-y-1">
             <div
@@ -230,7 +261,7 @@ export default function App() {
                   <span style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}>
                     {item.icon}
                   </span>
-                  <span className="flex-1 text-left">{item.label}</span>
+                  <span className="flex-1 text-left">{t(lang, item.labelKey)}</span>
                   {item.id === 'skins' && skins.length > 0 && (
                     <span
                       className="text-[10px] px-1.5 py-0.5 rounded-md font-mono tabular-nums border"
@@ -290,7 +321,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Nothing X Sliding-Ring Theme Picker */}
+        {/* Sliding-Ring Theme Picker */}
         <div className="px-3 pb-2.5">
           <div
             className="p-3 rounded-2xl border"
@@ -301,7 +332,7 @@ export default function App() {
           >
             <div className="flex items-center justify-between mb-2.5">
               <span className="text-[10px] uppercase tracking-wider font-semibold" style={{ color: 'var(--text-muted)' }}>
-                Тема
+                {t(lang, 'theme')}
               </span>
               <span className="text-[10px] font-medium" style={{ color: 'var(--text-secondary)' }}>
                 {activeThemeDef.subtitle}
@@ -320,22 +351,22 @@ export default function App() {
                   boxShadow: `0 0 12px ${activeThemeDef.swatch}55`,
                 }}
               />
-              {THEMES.map((t) => {
-                const isActive = t.id === theme;
+              {THEMES.map((tDef) => {
+                const isActive = tDef.id === theme;
                 return (
                   <button
-                    key={t.id}
+                    key={tDef.id}
                     type="button"
-                    onClick={() => setTheme(t.id)}
-                    aria-label={`Тема ${t.subtitle}`}
+                    onClick={() => setTheme(tDef.id)}
+                    aria-label={tDef.subtitle}
                     aria-pressed={isActive}
-                    title={t.subtitle}
+                    title={tDef.subtitle}
                     className="relative z-10 w-8 h-8 rounded-full flex items-center justify-center pressable"
                   >
                     <span
                       className="w-4 h-4 rounded-full block transition-transform duration-200"
                       style={{
-                        backgroundColor: t.swatch,
+                        backgroundColor: tDef.swatch,
                         transform: isActive ? 'scale(1.08)' : 'scale(0.88)',
                         opacity: isActive ? 1 : 0.72,
                       }}
@@ -353,16 +384,20 @@ export default function App() {
             className="p-2.5 rounded-xl border"
             style={{
               backgroundColor: 'var(--bg-inset)',
-              borderColor: 'var(--border-subtle)',
+              borderColor: wtRunning ? 'rgba(245, 158, 11, 0.45)' : 'var(--border-subtle)',
             }}
           >
             <div className="flex items-center gap-2">
               <span
                 className={`w-2 h-2 rounded-full shrink-0 ${
-                  validation?.exists ? 'bg-emerald-400' : 'bg-rose-400'
+                  wtRunning
+                    ? 'bg-amber-400 animate-pulse'
+                    : validation?.exists
+                      ? 'bg-emerald-400'
+                      : 'bg-rose-400'
                 }`}
                 style={
-                  validation?.exists
+                  validation?.exists && !wtRunning
                     ? { boxShadow: '0 0 8px rgba(52, 211, 153, 0.65)' }
                     : undefined
                 }
@@ -371,7 +406,11 @@ export default function App() {
                 className="text-[11px] font-medium truncate"
                 style={{ color: 'var(--text-primary)' }}
               >
-                {validation?.exists ? 'War Thunder найден' : 'Путь не указан'}
+                {wtRunning
+                  ? t(lang, 'wt_running')
+                  : validation?.exists
+                    ? t(lang, 'wt_found')
+                    : t(lang, 'wt_missing')}
               </span>
             </div>
             {validation?.wtPath && (
@@ -394,6 +433,7 @@ export default function App() {
         {activeTab === 'skins' && (
           <SkinsTab
             skins={skins}
+            unusedFiles={unusedFiles}
             onRefresh={refreshAll}
             onToggle={async (folder, enable) => {
               try {
@@ -403,10 +443,46 @@ export default function App() {
                 handleActionError(err);
               }
             }}
+            onBulkToggle={async (items, targetEnable) => {
+              try {
+                const updated = await window.wtApi.bulkToggleSkins(items, targetEnable);
+                setSkins(updated);
+                setUnusedFiles(await window.wtApi.scanUnusedSkinFiles());
+              } catch (err) {
+                handleActionError(err);
+              }
+            }}
+            onBulkDelete={async (items) => {
+              try {
+                const updated = await window.wtApi.bulkDeleteSkins(items);
+                setSkins(updated);
+                setUnusedFiles(await window.wtApi.scanUnusedSkinFiles());
+              } catch (err) {
+                handleActionError(err);
+              }
+            }}
+            onCleanUnused={async (paths) => {
+              try {
+                const res = await window.wtApi.cleanUnusedSkinFiles(paths);
+                setSkins(res.skins);
+                setUnusedFiles(res.unused);
+                pushToast({
+                  id: `clean-${Date.now()}`,
+                  filename: 'Очистка завершена',
+                  receivedBytes: 1,
+                  totalBytes: 1,
+                  status: 'done',
+                  message: `Удалено ${res.result.removedCount} лишних файл. Освобождено ${formatBytes(res.result.freedBytes)}!`,
+                });
+              } catch (err) {
+                handleActionError(err);
+              }
+            }}
             onRename={async (oldName, newName, enabled) => {
               try {
                 const updated = await window.wtApi.renameSkin(oldName, newName, enabled);
                 setSkins(updated);
+                setUnusedFiles(await window.wtApi.scanUnusedSkinFiles());
               } catch (err) {
                 handleActionError(err);
               }
@@ -415,6 +491,7 @@ export default function App() {
               try {
                 const updated = await window.wtApi.deleteSkin(folder, enabled);
                 setSkins(updated);
+                setUnusedFiles(await window.wtApi.scanUnusedSkinFiles());
               } catch (err) {
                 handleActionError(err);
               }
@@ -442,6 +519,7 @@ export default function App() {
               try {
                 const res = await window.wtApi.optimizeSkinTga(folder, enabled);
                 setSkins(res.skins);
+                setUnusedFiles(await window.wtApi.scanUnusedSkinFiles());
                 pushToast({
                   id,
                   filename: folder,
@@ -474,6 +552,7 @@ export default function App() {
               try {
                 const res = await window.wtApi.optimizeAllTga();
                 setSkins(res.skins);
+                setUnusedFiles(await window.wtApi.scanUnusedSkinFiles());
                 const totalSaved = res.results.reduce((acc, r) => acc + r.savedBytes, 0);
                 const totalFiles = res.results.reduce((acc, r) => acc + r.convertedCount, 0);
                 pushToast({
@@ -521,11 +600,45 @@ export default function App() {
             config={config}
             inventory={inventory}
             soundPacks={soundPacks}
+            killMessages={killMessages}
+            wtRunning={wtRunning}
             onRefresh={refreshAll}
             onToggleSoundMod={async (enabled) => {
               try {
                 const updated = await window.wtApi.setSoundMod(enabled);
                 setConfig(updated);
+              } catch (err) {
+                handleActionError(err);
+              }
+            }}
+            onToggleTestLocalization={async (enabled) => {
+              try {
+                const updated = await window.wtApi.setTestLocalization(enabled);
+                setConfig(updated);
+              } catch (err) {
+                handleActionError(err);
+              }
+            }}
+            onSaveKillMessages={async (updates) => {
+              try {
+                const updated = await window.wtApi.saveKillMessages(updates);
+                setKillMessages(updated);
+                pushToast({
+                  id: `km-${Date.now()}`,
+                  filename: 'lang/menu.csv',
+                  receivedBytes: 1,
+                  totalBytes: 1,
+                  status: 'done',
+                  message: 'Надписи убийств сохранены!',
+                });
+              } catch (err) {
+                handleActionError(err);
+              }
+            }}
+            onRestoreKillMessages={async () => {
+              try {
+                const updated = await window.wtApi.restoreKillMessages();
+                setKillMessages(updated);
               } catch (err) {
                 handleActionError(err);
               }
@@ -670,6 +783,8 @@ export default function App() {
             validation={validation}
             watchDownloads={watchDownloads}
             autoUpdate={autoUpdate}
+            minimizeToTray={minimizeToTray}
+            lang={lang}
             updateState={updateState}
             onToggleWatchDownloads={async (enabled) => {
               const next = await window.wtApi.setWatchDownloads(enabled);
@@ -679,6 +794,11 @@ export default function App() {
               const next = await window.wtApi.setAutoUpdate(enabled);
               setAutoUpdate(next.autoUpdate !== false);
             }}
+            onToggleMinimizeToTray={async (enabled) => {
+              const next = await window.wtApi.setMinimizeToTray(enabled);
+              setMinimizeToTray(next.minimizeToTray !== false);
+            }}
+            onChangeLang={handleChangeLang}
             onCheckUpdates={async () => {
               const next = await window.wtApi.checkForUpdates();
               if (next) setUpdateState(next);

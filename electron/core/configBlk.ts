@@ -8,14 +8,18 @@ function getPaths(wtPath: string) {
   return { configPath, backupPath };
 }
 
-function findSoundBlockRange(lines: string[]): { start: number; end: number } | null {
+function findNamedBlockRange(
+  lines: string[],
+  blockName: string,
+): { start: number; end: number } | null {
+  const regex = new RegExp(`^\\s*${blockName}\\s*\\{`);
   let start = -1;
   let depth = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (start === -1) {
-      if (/^\s*sound\s*\{/.test(line)) {
+      if (regex.test(line)) {
         start = i;
         for (const ch of line) {
           if (ch === '{') depth++;
@@ -35,6 +39,57 @@ function findSoundBlockRange(lines: string[]): { start: number; end: number } | 
   return null;
 }
 
+function readBoolInBlock(lines: string[], blockName: string, keyName: string): boolean {
+  const range = findNamedBlockRange(lines, blockName);
+  if (!range) return false;
+  const blockText = lines.slice(range.start, range.end + 1).join('\n');
+  const rx = new RegExp(`${keyName}\\s*:\\s*b\\s*=\\s*(yes|no|true|false)`, 'i');
+  const match = blockText.match(rx);
+  if (!match) return false;
+  const val = match[1].toLowerCase();
+  return val === 'yes' || val === 'true';
+}
+
+function setBoolInBlock(
+  wtPath: string,
+  blockName: string,
+  keyName: string,
+  enabled: boolean,
+): ConfigStatus {
+  const { configPath } = getPaths(wtPath);
+  ensureConfigBackup(wtPath);
+
+  const raw = fs.readFileSync(configPath, 'utf8');
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const lines = raw.split(/\r?\n/);
+  const boolStr = enabled ? 'yes' : 'no';
+  const keyRx = new RegExp(`${keyName}\\s*:\\s*b\\s*=`, 'i');
+  const valRx = new RegExp(`${keyName}\\s*:\\s*b\\s*=\\s*(yes|no|true|false)`, 'i');
+
+  const range = findNamedBlockRange(lines, blockName);
+  if (range) {
+    let updated = false;
+    for (let i = range.start; i <= range.end; i++) {
+      if (keyRx.test(lines[i])) {
+        lines[i] = lines[i].replace(valRx, `${keyName}:b=${boolStr}`);
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      lines.splice(range.end, 0, `  ${keyName}:b=${boolStr}`);
+    }
+  } else {
+    if (lines.length > 0 && lines[lines.length - 1] !== '') {
+      lines.push('');
+    }
+    lines.push(`${blockName}{`, `  ${keyName}:b=${boolStr}`, '}');
+  }
+
+  fs.writeFileSync(configPath, lines.join(eol), 'utf8');
+  return readConfigStatus(wtPath);
+}
+
 export function readConfigStatus(wtPath: string): ConfigStatus {
   const { configPath, backupPath } = getPaths(wtPath);
   const exists = fs.existsSync(configPath);
@@ -44,6 +99,7 @@ export function readConfigStatus(wtPath: string): ConfigStatus {
     return {
       exists: false,
       soundModEnabled: false,
+      testLocalization: false,
       hangarBlk: null,
       hasBackup,
       configPath,
@@ -54,16 +110,8 @@ export function readConfigStatus(wtPath: string): ConfigStatus {
   const content = fs.readFileSync(configPath, 'utf8');
   const lines = content.split(/\r?\n/);
 
-  let soundModEnabled = false;
-  const soundRange = findSoundBlockRange(lines);
-  if (soundRange) {
-    const blockText = lines.slice(soundRange.start, soundRange.end + 1).join('\n');
-    const modMatch = blockText.match(/enable_mod\s*:\s*b\s*=\s*(yes|no|true|false)/i);
-    if (modMatch) {
-      const val = modMatch[1].toLowerCase();
-      soundModEnabled = val === 'yes' || val === 'true';
-    }
-  }
+  const soundModEnabled = readBoolInBlock(lines, 'sound', 'enable_mod');
+  const testLocalization = readBoolInBlock(lines, 'debug', 'testLocalization');
 
   let hangarBlk: string | null = null;
   let topDepth = 0;
@@ -83,6 +131,7 @@ export function readConfigStatus(wtPath: string): ConfigStatus {
   return {
     exists: true,
     soundModEnabled,
+    testLocalization,
     hangarBlk,
     hasBackup,
     configPath,
@@ -120,39 +169,11 @@ export function restoreConfigBackup(wtPath: string): ConfigStatus {
 }
 
 export function setSoundModEnabled(wtPath: string, enabled: boolean): ConfigStatus {
-  const { configPath } = getPaths(wtPath);
-  ensureConfigBackup(wtPath);
+  return setBoolInBlock(wtPath, 'sound', 'enable_mod', enabled);
+}
 
-  const raw = fs.readFileSync(configPath, 'utf8');
-  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
-  const lines = raw.split(/\r?\n/);
-  const boolStr = enabled ? 'yes' : 'no';
-
-  const soundRange = findSoundBlockRange(lines);
-  if (soundRange) {
-    let updated = false;
-    for (let i = soundRange.start; i <= soundRange.end; i++) {
-      if (/enable_mod\s*:\s*b\s*=/i.test(lines[i])) {
-        lines[i] = lines[i].replace(
-          /enable_mod\s*:\s*b\s*=\s*(yes|no|true|false)/i,
-          `enable_mod:b=${boolStr}`,
-        );
-        updated = true;
-        break;
-      }
-    }
-    if (!updated) {
-      lines.splice(soundRange.end, 0, `  enable_mod:b=${boolStr}`);
-    }
-  } else {
-    if (lines.length > 0 && lines[lines.length - 1] !== '') {
-      lines.push('');
-    }
-    lines.push('sound{', `  enable_mod:b=${boolStr}`, '}');
-  }
-
-  fs.writeFileSync(configPath, lines.join(eol), 'utf8');
-  return readConfigStatus(wtPath);
+export function setTestLocalization(wtPath: string, enabled: boolean): ConfigStatus {
+  return setBoolInBlock(wtPath, 'debug', 'testLocalization', enabled);
 }
 
 export function setCustomHangar(wtPath: string, hangarBlkRelPath: string | null): ConfigStatus {

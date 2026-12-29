@@ -13,6 +13,7 @@ import {
   restoreConfigBackup,
   setCustomHangar,
   setSoundModEnabled,
+  setTestLocalization,
 } from '../electron/core/configBlk.ts';
 import { isGenericSiteTitle } from '../electron/core/archiveInstaller.ts';
 import { generateTextureThumbnail } from '../electron/core/textureThumb.ts';
@@ -29,6 +30,13 @@ import {
   saveCurrentAsProfile,
 } from '../electron/core/profiles.ts';
 import { isNewerVersion, selectWindowsAsset } from '../electron/core/updater.ts';
+import { cleanUnusedSkinFiles, scanUnusedSkinFiles } from '../electron/core/skinCleaner.ts';
+import {
+  readKillMessages,
+  restoreKillMessages,
+  saveKillMessages,
+} from '../electron/core/killMessages.ts';
+import { parseSightBlkContent } from '../electron/core/sightParser.ts';
 
 const SAMPLE_EF2000_BLK = `name:t="user"
 
@@ -381,5 +389,101 @@ describe('updater helpers', () => {
     assert.equal(selectWindowsAsset(assets, true)?.name, 'WT-Mod-Hub-0.3.0-portable.exe');
     assert.equal(selectWindowsAsset(assets, false)?.name, 'WT-Mod-Hub-0.3.0-setup.exe');
     assert.equal(selectWindowsAsset([], true), null);
+  });
+});
+
+describe('v0.3 modules', () => {
+  it('toggles debug.testLocalization in config.blk without losing existing settings', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wtmodhub-loc-'));
+    try {
+      const cfgPath = path.join(tmp, 'config.blk');
+      fs.writeFileSync(cfgPath, `${SAMPLE_CONFIG_BLK}\ndebug{\n  netLogerr:b=yes\n}\n`, 'utf8');
+      assert.equal(readConfigStatus(tmp).testLocalization, false);
+      assert.equal(setTestLocalization(tmp, true).testLocalization, true);
+      assert.match(fs.readFileSync(cfgPath, 'utf8'), /netLogerr:b=yes/);
+      assert.equal(setTestLocalization(tmp, false).testLocalization, false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('finds and removes only unreferenced textures in UserSkins', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wtmodhub-clean-'));
+    try {
+      const skinDir = path.join(tmp, 'UserSkins', 'ef_test');
+      fs.mkdirSync(skinDir, { recursive: true });
+      fs.writeFileSync(path.join(skinDir, 'ef_2000_block_10.blk'), SAMPLE_EF2000_BLK, 'utf8');
+      fs.writeFileSync(path.join(skinDir, 'EurofighterMask.dds'), 'used');
+      fs.writeFileSync(path.join(skinDir, 'ef_2000_block_10_n.dds'), 'used');
+      fs.writeFileSync(path.join(skinDir, 'all_c.dds'), 'used');
+      fs.writeFileSync(path.join(skinDir, 'leftover_template.tga'), 'junkjunkjunk');
+
+      const unused = scanUnusedSkinFiles(tmp);
+      assert.equal(unused.length, 1);
+      assert.equal(unused[0].fileName, 'leftover_template.tga');
+
+      const res = cleanUnusedSkinFiles(tmp, unused.map((u) => u.fullPath));
+      assert.equal(res.removedCount, 1);
+      assert.equal(res.freedBytes, 12);
+      assert.equal(fs.existsSync(path.join(skinDir, 'EurofighterMask.dds')), true);
+      assert.equal(fs.existsSync(path.join(skinDir, 'leftover_template.tga')), false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('reads, edits, backs up, and restores kill messages in lang/menu.csv', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wtmodhub-km-'));
+    try {
+      const langDir = path.join(tmp, 'lang');
+      fs.mkdirSync(langDir, { recursive: true });
+      const csv = [
+        '"<ID|readonly|noverify>";"<English>";"<Russian>"',
+        '"exp_reasons/kill";"Aircraft destroyed";"Самолёт уничтожен"',
+        '"exp_reasons/hit";"Hit";"Попадание"',
+      ].join('\n');
+      fs.writeFileSync(path.join(langDir, 'menu.csv'), csv, 'utf8');
+
+      const initial = readKillMessages(tmp);
+      assert.equal(initial.langExists, true);
+      assert.equal(initial.entries.find((e) => e.key === 'exp_reasons/kill')?.ru, 'Самолёт уничтожен');
+
+      const saved = saveKillMessages(tmp, {
+        'exp_reasons/kill': { ru: 'В АНГАР!', en: 'BACK TO HANGAR!' },
+      });
+      assert.equal(saved.hasBackup, true);
+      assert.equal(saved.entries.find((e) => e.key === 'exp_reasons/kill')?.ru, 'В АНГАР!');
+
+      const restored = restoreKillMessages(tmp);
+      assert.equal(restored.entries.find((e) => e.key === 'exp_reasons/kill')?.ru, 'Самолёт уничтожен');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('parses tank sight .blk lines, circles, texts, and distances', () => {
+    const sampleSight = `
+crosshairHorVertSize:p2=3, 2
+crosshairColor:c=20, 20, 20, 255
+crosshairLightColor:c=255, 40, 40, 255
+crosshair_distances{
+  distance:p3=400, 4, 0
+  distance:p3=800, 8, 0
+}
+drawLines{
+  line{ line:p4=-10, 0, 10, 0; thousandth:b=yes }
+}
+drawCircles{
+  circle{ pos:p2=0, 0; diameter:r=8; size:r=2; thousandth:b=yes }
+}
+drawTexts{
+  text{ text:t="RANGE"; pos:p2=0, -14; size:r=1 }
+}`;
+    const parsed = parseSightBlkContent('test_sight.blk', sampleSight);
+    assert.equal(parsed.lines.length, 1);
+    assert.equal(parsed.circles.length, 1);
+    assert.equal(parsed.texts.length, 1);
+    assert.equal(parsed.distances.length, 2);
+    assert.equal(parsed.texts[0].text, 'RANGE');
   });
 });

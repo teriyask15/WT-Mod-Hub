@@ -1,6 +1,6 @@
 {
   "name": "wt-mod-hub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Менеджер модов War Thunder со встроенным WT Live (скины, прицелы, озвучки, ангары, миссии)",
   "main": "dist-electron/main.cjs",

@@ -56,6 +56,7 @@ export interface ModInventory {
 export interface ConfigStatus {
   exists: boolean;
   soundModEnabled: boolean;
+  testLocalization: boolean;
   hangarBlk: string | null;
   hasBackup: boolean;
   configPath: string;
@@ -77,6 +78,74 @@ export interface AppSettings {
   wtPath: string;
   watchDownloads?: boolean;
   autoUpdate?: boolean;
+  minimizeToTray?: boolean;
+}
+
+export interface UnusedSkinFile {
+  folderName: string;
+  enabled: boolean;
+  fileName: string;
+  fullPath: string;
+  sizeBytes: number;
+}
+
+export interface CleanUnusedResult {
+  removedCount: number;
+  freedBytes: number;
+}
+
+export interface KillMessageEntry {
+  key: string;
+  labelRu: string;
+  labelEn: string;
+  ru: string;
+  en: string;
+}
+
+export interface KillMessagesState {
+  langExists: boolean;
+  csvPath: string;
+  hasBackup: boolean;
+  entries: KillMessageEntry[];
+}
+
+export interface SightLine {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  thousandth: boolean;
+}
+
+export interface SightCircle {
+  x: number;
+  y: number;
+  diameter: number;
+  size: number;
+  thousandth: boolean;
+}
+
+export interface SightText {
+  text: string;
+  x: number;
+  y: number;
+  size: number;
+}
+
+export interface SightDistance {
+  dist: number;
+  label?: number;
+}
+
+export interface ParsedSightData {
+  fileName: string;
+  crosshairHorVertSize: [number, number];
+  crosshairColor: [number, number, number, number];
+  crosshairLightColor: [number, number, number, number];
+  lines: SightLine[];
+  circles: SightCircle[];
+  texts: SightText[];
+  distances: SightDistance[];
 }
 
 export interface UpdateState {

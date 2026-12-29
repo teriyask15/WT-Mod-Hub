@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  CheckSquare,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -11,18 +12,28 @@ import {
   Power,
   RefreshCw,
   Search,
+  Sparkles,
+  Square,
   Trash2,
   Upload,
   X,
   Zap,
 } from 'lucide-react';
-import type { SkinEntry } from '../../electron/core/types.ts';
+import type { SkinEntry, UnusedSkinFile } from '../../electron/core/types.ts';
 import { formatBytes } from '../utils/format.ts';
+import { findSisterVehicles } from '../data/vehicleFamilies.ts';
 
 interface SkinsTabProps {
   skins: SkinEntry[];
+  unusedFiles: UnusedSkinFile[];
   onRefresh: () => void;
   onToggle: (folderName: string, enable: boolean) => Promise<void>;
+  onBulkToggle: (
+    items: { folderName: string; enabled: boolean }[],
+    targetEnable: boolean,
+  ) => Promise<void>;
+  onBulkDelete: (items: { folderName: string; enabled: boolean }[]) => Promise<void>;
+  onCleanUnused: (paths: string[]) => Promise<void>;
   onRename: (oldName: string, newName: string, enabled: boolean) => Promise<void>;
   onDelete: (folderName: string, enabled: boolean) => Promise<void>;
   onChangeCover: (folderName: string) => Promise<void>;
@@ -46,8 +57,12 @@ const STATUS_TABS = [
 
 export const SkinsTab: React.FC<SkinsTabProps> = ({
   skins,
+  unusedFiles,
   onRefresh,
   onToggle,
+  onBulkToggle,
+  onBulkDelete,
+  onCleanUnused,
   onRename,
   onDelete,
   onChangeCover,
@@ -62,6 +77,10 @@ export const SkinsTab: React.FC<SkinsTabProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled'>('all');
   const [isDragging, setIsDragging] = useState(false);
   const [featuredIndex, setFeaturedIndex] = useState(0);
+
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+  const [showUnusedModal, setShowUnusedModal] = useState(false);
 
   const [renamingSkin, setRenamingSkin] = useState<SkinEntry | null>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -103,6 +122,28 @@ export const SkinsTab: React.FC<SkinsTabProps> = ({
   const featuredSkin =
     filtered.length > 0 ? filtered[featuredIndex % filtered.length] : null;
   const activeStatusIdx = STATUS_TABS.findIndex((t) => t.val === statusFilter);
+  const unusedTotalBytes = useMemo(
+    () => unusedFiles.reduce((acc, f) => acc + f.sizeBytes, 0),
+    [unusedFiles],
+  );
+  const skinKey = (s: SkinEntry) => `${s.enabled ? 'on' : 'off'}:${s.folderName}`;
+  const toggleSelect = (s: SkinEntry) => {
+    const k = skinKey(s);
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(k)) next.delete(k);
+      else next.add(k);
+      return next;
+    });
+  };
+  const selectedSkins = useMemo(
+    () => skins.filter((s) => selectedKeys.has(skinKey(s))),
+    [skins, selectedKeys],
+  );
+  const sisterInfo = useMemo(
+    () => findSisterVehicles(cloneSourceBlk.replace(/\.blk$/i, '')),
+    [cloneSourceBlk],
+  );
 
   const handleCardMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -186,7 +227,38 @@ export const SkinsTab: React.FC<SkinsTabProps> = ({
               )}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            {unusedFiles.length > 0 && (
+              <button
+                onClick={() => setShowUnusedModal(true)}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold pressable bg-sky-500/15 border-sky-500/35 text-sky-300 hover:bg-sky-500/25"
+                title="Удалить неиспользуемые .tga/.dds, на которые не ссылается ни один .blk"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Мусор ({formatBytes(unusedTotalBytes)})
+              </button>
+            )}
+            <button
+              onClick={() => {
+                setSelectMode((v) => !v);
+                setSelectedKeys(new Set());
+              }}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-medium pressable ${
+                selectMode ? 'border-white/30 bg-white/10 text-white' : ''
+              }`}
+              style={
+                !selectMode
+                  ? {
+                      backgroundColor: 'var(--bg-card)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)',
+                    }
+                  : undefined
+              }
+            >
+              <CheckSquare className="w-3.5 h-3.5" />
+              {selectMode ? 'Готово' : 'Выбрать'}
+            </button>
             {stats.tgaCount > 0 && (
               <button
                 onClick={() => {
@@ -511,14 +583,22 @@ export const SkinsTab: React.FC<SkinsTabProps> = ({
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4">
-            {filtered.map((skin, idx) => (
+            {filtered.map((skin, idx) => {
+              const key = skinKey(skin);
+              const isSelected = selectedKeys.has(key);
+              return (
               <div
-                key={`${skin.enabled ? 'on' : 'off'}:${skin.folderName}`}
+                key={key}
                 onMouseMove={handleCardMouseMove}
-                onClick={() => setFeaturedIndex(idx)}
+                onClick={() => (selectMode ? toggleSelect(skin) : setFeaturedIndex(idx))}
                 className={`group rounded-2xl overflow-hidden flex flex-col spring-card sheen-surface cursor-pointer ${
                   skin.enabled ? '' : 'opacity-65 hover:opacity-100'
                 }`}
+                style={
+                  isSelected
+                    ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 1px var(--accent)' }
+                    : undefined
+                }
               >
                 {/* Thumbnail */}
                 <div
@@ -552,6 +632,17 @@ export const SkinsTab: React.FC<SkinsTabProps> = ({
                   />
 
                   <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+                    {selectMode && (
+                      <span
+                        className="p-0.5 rounded-md bg-black/75 border border-white/20 text-white"
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+                        ) : (
+                          <Square className="w-4 h-4 text-zinc-400" />
+                        )}
+                      </span>
+                    )}
                     <span
                       className={`px-2 py-0.5 rounded-full text-[10px] font-semibold backdrop-blur-md border ${
                         skin.enabled
@@ -704,10 +795,146 @@ export const SkinsTab: React.FC<SkinsTabProps> = ({
                   </div>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
+
+      {/* Bulk Action Bar */}
+      {selectMode && selectedSkins.length > 0 && (
+        <div
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 px-4 py-2.5 rounded-2xl border shadow-2xl flex items-center gap-3 backdrop-blur-md animate-pill-drop"
+          style={{
+            backgroundColor: 'rgba(18, 18, 22, 0.96)',
+            borderColor: 'var(--border-hover)',
+          }}
+        >
+          <span className="text-xs font-semibold tabular-nums">
+            Выбрано: {selectedSkins.length}
+          </span>
+          <button
+            onClick={async () => {
+              await onBulkToggle(
+                selectedSkins.map((s) => ({ folderName: s.folderName, enabled: s.enabled })),
+                true,
+              );
+              setSelectedKeys(new Set());
+            }}
+            className="px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 text-xs font-semibold pressable"
+          >
+            Вкл
+          </button>
+          <button
+            onClick={async () => {
+              await onBulkToggle(
+                selectedSkins.map((s) => ({ folderName: s.folderName, enabled: s.enabled })),
+                false,
+              );
+              setSelectedKeys(new Set());
+            }}
+            className="px-2.5 py-1 rounded-lg bg-white/10 text-zinc-200 text-xs font-semibold pressable"
+          >
+            Выкл
+          </button>
+          <button
+            onClick={async () => {
+              if (window.confirm(`Удалить выбранные скины (${selectedSkins.length}) навсегда?`)) {
+                await onBulkDelete(
+                  selectedSkins.map((s) => ({ folderName: s.folderName, enabled: s.enabled })),
+                );
+                setSelectedKeys(new Set());
+                setSelectMode(false);
+              }
+            }}
+            className="px-2.5 py-1 rounded-lg bg-rose-500/20 text-rose-300 text-xs font-semibold pressable"
+          >
+            Удалить
+          </button>
+          <button
+            onClick={() => setSelectedKeys(new Set())}
+            className="text-zinc-400 hover:text-white text-xs pressable"
+          >
+            Сбросить
+          </button>
+        </div>
+      )}
+
+      {/* Unused Files Cleaner Modal */}
+      {showUnusedModal && (
+        <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className="border rounded-2xl w-full max-w-lg p-5 shadow-2xl animate-modal"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="text-sm font-bold">Неиспользуемые файлы в UserSkins</h3>
+              <button
+                onClick={() => setShowUnusedModal(false)}
+                className="text-zinc-400 hover:text-zinc-100 pressable"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs mb-3" style={{ color: 'var(--text-secondary)' }}>
+              На эти `.tga` / `.dds` файлы не ссылается ни один `.blk` в их папке. Их удаление освободит{' '}
+              <b>{formatBytes(unusedTotalBytes)}</b> без потери качества скинов.
+            </p>
+            <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
+              {unusedFiles.map((f) => (
+                <div
+                  key={f.fullPath}
+                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs"
+                  style={{
+                    backgroundColor: 'var(--bg-inset)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  <div className="min-w-0">
+                    <p className="font-mono truncate">{f.fileName}</p>
+                    <p className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+                      {f.folderName}
+                    </p>
+                  </div>
+                  <span className="font-mono text-[10px] tabular-nums text-sky-300 shrink-0">
+                    {formatBytes(f.sizeBytes)}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2 mt-4">
+              <button
+                onClick={() => setShowUnusedModal(false)}
+                className="px-3 py-1.5 rounded-lg border text-xs pressable"
+                style={{
+                  backgroundColor: 'var(--bg-card)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                Отмена
+              </button>
+              <button
+                onClick={async () => {
+                  await onCleanUnused(unusedFiles.map((f) => f.fullPath));
+                  setShowUnusedModal(false);
+                }}
+                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold text-xs pressable"
+                style={{
+                  backgroundColor: 'var(--accent)',
+                  color: 'var(--accent-fg)',
+                }}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Очистить ({formatBytes(unusedTotalBytes)})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Rename Modal */}
       {renamingSkin && (
@@ -835,6 +1062,30 @@ export const SkinsTab: React.FC<SkinsTabProps> = ({
                   }}
                   autoFocus
                 />
+                {sisterInfo.suggestions.length > 0 && (
+                  <div className="mt-2.5">
+                    <p className="text-[10px] mb-1.5" style={{ color: 'var(--text-muted)' }}>
+                      Сестринские машины ({sisterInfo.familyName}):
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {sisterInfo.suggestions.map((sid) => (
+                        <button
+                          key={sid}
+                          type="button"
+                          onClick={() => setCloneTargetId(sid)}
+                          className="px-2 py-0.5 rounded-md border font-mono text-[10px] pressable hover:border-sky-400/60 hover:text-sky-300"
+                          style={{
+                            backgroundColor: 'var(--bg-inset)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          {sid}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
             <div className="flex justify-end gap-2 mt-4">

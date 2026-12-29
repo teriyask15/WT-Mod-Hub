@@ -9,14 +9,19 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { UpdateState, WtValidation } from '../../electron/core/types.ts';
+import type { Lang } from '../i18n.ts';
 
 interface SettingsTabProps {
   validation: WtValidation | null;
   watchDownloads: boolean;
   autoUpdate: boolean;
+  minimizeToTray: boolean;
+  lang: Lang;
   updateState: UpdateState | null;
   onToggleWatchDownloads: (enabled: boolean) => Promise<void>;
   onToggleAutoUpdate: (enabled: boolean) => Promise<void>;
+  onToggleMinimizeToTray: (enabled: boolean) => Promise<void>;
+  onChangeLang: (lang: Lang) => void;
   onCheckUpdates: () => Promise<void>;
   onInstallUpdate: () => Promise<void>;
   onPickFolder: () => Promise<void>;
@@ -61,9 +66,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   validation,
   watchDownloads,
   autoUpdate,
+  minimizeToTray,
+  lang,
   updateState,
   onToggleWatchDownloads,
   onToggleAutoUpdate,
+  onToggleMinimizeToTray,
+  onChangeLang,
   onCheckUpdates,
   onInstallUpdate,
   onPickFolder,
@@ -156,7 +165,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     color: 'var(--text-secondary)',
                   }}
                 >
-                  v{updateState?.currentVersion || '0.2.0'}
+                  v{updateState?.currentVersion || '0.3.0'}
                 </span>
               </div>
               <p className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
@@ -246,6 +255,69 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 />
               </div>
             )}
+          </div>
+        </div>
+
+        <div
+          className="border rounded-2xl p-5 flex items-center justify-between gap-4"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <div>
+            <h2 className="text-sm font-bold">Сворачивать в трей при закрытии</h2>
+            <p className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+              Приложение тихо работает в трее, следит за «Загрузками» и проверяет обновления с GitHub.
+            </p>
+          </div>
+          <button
+            onClick={() => onToggleMinimizeToTray(!minimizeToTray)}
+            className={`relative w-12 h-6 rounded-full shrink-0 pressable ${
+              minimizeToTray ? 'bg-emerald-500' : 'bg-zinc-700'
+            }`}
+          >
+            <span
+              className={`absolute top-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform duration-200 ${
+                minimizeToTray ? 'left-[26px]' : 'left-0.5'
+              }`}
+            />
+          </button>
+        </div>
+
+        <div
+          className="border rounded-2xl p-5 flex items-center justify-between gap-4"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <div>
+            <h2 className="text-sm font-bold">Язык интерфейса / Language</h2>
+            <p className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+              Переключение навигации и подписей RU / EN
+            </p>
+          </div>
+          <div
+            className="flex items-center p-1 rounded-xl border"
+            style={{
+              backgroundColor: 'var(--bg-inset)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            {(['ru', 'en'] as const).map((code) => (
+              <button
+                key={code}
+                onClick={() => onChangeLang(code)}
+                className="px-3 py-1 rounded-lg text-xs font-bold uppercase pressable"
+                style={{
+                  backgroundColor: lang === code ? 'var(--accent)' : 'transparent',
+                  color: lang === code ? 'var(--accent-fg)' : 'var(--text-secondary)',
+                }}
+              >
+                {code}
+              </button>
+            ))}
           </div>
         </div>
 
